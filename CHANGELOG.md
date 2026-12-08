@@ -2,6 +2,17 @@
 
 Versions are tagged `vX.Y.Z`. Small fixes bump the last number; features and large fixes bump the middle one.
 
+## Unreleased
+
+### Fixed
+- **Closing after the car scene:** the game could close with "c0000005 accessing 0" at `f_70006d7ab8+2e7d` when the
+  first stage's car scene (`FirstCarDeform`) ended, or a few minutes after it, and at `+47a9` at a stage clear
+  ([#25](https://github.com/scarxity/kirby-forgotten-land-recompiled/issues/25)). `f_70006d7ab8` is the script VM: a
+  script read a field through an empty reference. Its variable reads, writes and copies now check for that address
+  (the null page) and skip the access instead (a read gives 0), and `game.log` names the variable, its type and the
+  script class in `[script]` lines, so the empty reference can be traced. Accesses with an address are unchanged. The
+  game code is built again once after this update (`tools/patches.py` changed).
+
 ## 0.5.0
 
 **Past the car scene, AMD cards past the first steps, prepared shaders kept.**

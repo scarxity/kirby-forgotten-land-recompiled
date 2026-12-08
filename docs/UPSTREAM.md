@@ -98,9 +98,10 @@ carries one of this repo's fixes; the engine stays as LAS has it otherwise.
 
 - The game layer, outside the copied paths: `game/game.h` (name, program id, log name, RomFS markers, modules,
   nn::init::Start) and `game/game.mk` (exe name, version).
-- The game's slots: `runtime/game_addresses/versions.h` (Kirby 1.0.0's main build ID, its one line); empty:
-  `patches_v1_0_0.h`, `runtime_v1_0_0.h`, `romfs_files.h`, `runtime/hle/hooks.c`, `runtime/nvn/shader_variants.txt`,
-  `tools/patches.py`, `tools/chunk_bounds.py`, and `runtime/menu_sfx.c` (silent).
+- The game's slots: `runtime/game_addresses/versions.h` (Kirby 1.0.0's main build ID, its one line); the script VM's
+  null-reference guard in `patches_v1_0_0.h`, `tools/patches.py` and `runtime/hle/hooks.c` (the game's own); empty:
+  `runtime_v1_0_0.h`, `romfs_files.h`, `runtime/nvn/shader_variants.txt`, `tools/chunk_bounds.py`, and
+  `runtime/menu_sfx.c` (silent).
 - `runtime/services/hwopus.c` (Opus decoding) and `network.c` (an offline console's nifm, ssl, bsd, ldn), from
   letsgo-recomp (MIT) by way of v0.2.0.
 - `runtime/setup_cli.c`, `setup_cli.h`: the launchers' commands (`docs/launcher-runtime-contract.md`).

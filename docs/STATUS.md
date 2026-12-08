@@ -40,7 +40,9 @@ Reproduce the opening and the first stage with `bash tools/run_scripted.sh <name
   don't name). These are kept, so later plays have none.
 - Rarely, the game crashed after the opening movie while the PC was heavily overloaded: a UI script read an empty
   widget. It did not happen in 15 runs without other load, including runs that starved the game's threads on purpose
-  and 3,265 injected pauses.
+  and 3,265 injected pauses. A script reading or writing a variable through an empty reference (the car scene's crash,
+  issue #25, perhaps this one too) now skips that access and logs it as `[script] ... through an empty reference`; why
+  the reference is empty on this port is not known yet.
 - A lost GPU device in Mouthful Mode was reported on 0.2.0 (issues #10 and #6). It did not happen on 0.2.0 or 0.3.0 in
   20-minute runs at 4K on the developer PC. The log now names the memory the GPU was reading.
 - On AMD, an RX 550 showed a black screen (issue #11). The fixes follow the Vulkan spec, and a software Vulkan driver
