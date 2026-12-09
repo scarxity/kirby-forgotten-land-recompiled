@@ -2430,8 +2430,12 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     return h;
 }
 
-#define PROG_TAB 4096
-static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
+// Programs by code address and keys, pipelines by state (get_program_, draw_), looked up as command lists are executed
+// (backend_execute): no lock, as with the fixed tables before. They grow like the prepared tables above (prep_put: at
+// half full). Fixed 4096 / 8192-slot tables filled up after 6-8 minutes of play (the game hands over the same shaders at
+// many addresses), and a lookup missing from a full table probed forever: the picture stopped, one core busy (#28).
+static PrepEnt *prog_tab, *pipe_tab;
+static size_t prog_tab_cap, pipe_tab_cap, prog_tab_n, pipe_tab_n;
 
 static void prog_fp_check(Prog *p, NvnProgram *np) {  // (the lookups below are by code address: shader_prep.h)
     shader_fp_check(&p->fp[0], &np->stages[0], "vs");
@@ -2487,11 +2491,11 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 2; i++) { h ^= i ? fkey->tex_sint : fkey->tex_uint; h *= 0x100000001B3ull; }
     if (!h) h = 1;
-    uint32_t slot = (uint32_t)(h ^ (h >> 31)) & (PROG_TAB - 1);
-    while (prog_tab[slot].key && prog_tab[slot].key != h) slot = (slot + 1) & (PROG_TAB - 1);
-    if (prog_tab[slot].key) {
-        prog_fp_check(prog_tab[slot].prog, np);
-        return prog_tab[slot].prog;
+    uint64_t lookup_key = h ^ (h >> 31);
+    Prog *cached = prep_get(prog_tab, prog_tab_cap, lookup_key);
+    if (cached) {
+        prog_fp_check(cached, np);
+        return cached;
     }
     // Prepared before the game, or met before at another address: found by content (the same code and keys; vertex +
     // fragment only). The game loads the same shaders at several addresses (each model's archive has its own copy):
@@ -2502,8 +2506,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         ck = vh && fh ? prog_content_key(vh, fh, vkey, fkey) : 0;
         Prog *pp = ck && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
         if (pp) {
-            prog_tab[slot].key = h;
-            prog_tab[slot].prog = pp;
+            prep_put(&prog_tab, &prog_tab_cap, &prog_tab_n, lookup_key, pp);
             prog_fp_check(pp, np);
             return pp;
         }
@@ -2511,8 +2514,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     }
     Prog *p = calloc(1, sizeof *p);
     prog_fp_check(p, np);  // (takes the fingerprint)
-    prog_tab[slot].key = h;
-    prog_tab[slot].prog = p;
+    prep_put(&prog_tab, &prog_tab_cap, &prog_tab_n, lookup_key, p);
     if (ck) PREP_PUT_NEW(prep_progs, ck, p);
     for (int i = 0; i < (gs ? 3 : 2); i++) {
         p->code[i] = np->stages[i].code_addr;
@@ -2739,9 +2741,6 @@ struct PipeMemo {
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
-#define PIPE_TAB 8192
-static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
-
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
 static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
@@ -6197,8 +6196,9 @@ static int g_cs_n;  // (compute program table below)
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
-    memset(prog_tab, 0, sizeof prog_tab);
-    memset(pipe_tab, 0, sizeof pipe_tab);
+    if (prog_tab) memset(prog_tab, 0, prog_tab_cap * sizeof *prog_tab);
+    if (pipe_tab) memset(pipe_tab, 0, pipe_tab_cap * sizeof *pipe_tab);
+    prog_tab_n = pipe_tab_n = 0;
     key_gen++;  // (the key memo: the tables' answers are gone)
     ds_gen++;   // (set reuse: the heap import below is destroyed at once)
     g_cs_n = 0;
@@ -7565,9 +7565,8 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
-        uint32_t pslot = (uint32_t)(ph ^ (ph >> 29)) & (PIPE_TAB - 1);
-        while (pipe_tab[pslot].key && pipe_tab[pslot].key != ph) pslot = (pslot + 1) & (PIPE_TAB - 1);
-        pp = pipe_tab[pslot].pipe;
+        uint64_t lookup_key = ph ^ (ph >> 29);
+        pp = prep_get(pipe_tab, pipe_tab_cap, lookup_key);
         if (!pp) {
             if (shader_rec_recording() && !pr->gi && !pr->vs_only) {  // (variant records: vertex + fragment programs only)
                 ShaderRec rec;
@@ -7590,8 +7589,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 pp->k = k;
                 run_job(build_pipeline, pp);
             }
-            pipe_tab[pslot].key = ph;
-            pipe_tab[pslot].pipe = pp;
+            prep_put(&pipe_tab, &pipe_tab_cap, &pipe_tab_n, lookup_key, pp);
         }
         if (pm) {
             pm->gen = key_gen; pm->ncolor = pass_ncolor; pm->samples = pass_samples; pm->depth = pass_depth; pm->stencil = pass_stencil;
