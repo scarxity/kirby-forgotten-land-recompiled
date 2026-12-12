@@ -10,6 +10,10 @@ typedef struct {
     double vx, vy, vw, vh;     // where the image is drawn in the window (pixels)
 } OutScale;
 
+// NVIDIA DLSS chosen and running (runtime/nvn/vulkan/dlss.c): the render size's share of the display's (its mode), the
+// Resolution and Dynamic resolution settings set aside. 0: not in use.
+extern float g_dlss_render_scale;
+
 // dw x dh: the window's drawable size in pixels; now: seconds; GPU time of the last frame: game_ms the game's (< 0:
 // unknown), win_ms the window step's - the game's image drawn into the window (upscale, SMAA) and the menu (< 0:
 // unknown / not counted)
@@ -21,6 +25,8 @@ double output_scale_dynamic_factor(void);
 int output_scale_dynamic_state(void);
 // The size the game's frames are drawn at now (pixels: the render scale x 1920x1080); the FPS counter shows it with Dynamic
 void output_scale_render_size(int *w, int *h);
+// Final image size in the window, after reconstruction/scaling; distinct from the internal input size.
+void output_scale_output_size(int *w, int *h);
 double output_scale_dynamic_hold_fps(void);
 // The device's thermal state (metal.m: NSProcessInfo, at start and at every change): 0 nominal, 1 fair, 2 serious, 3
 // critical. Dynamic's heat rules on a paced GPU go by it (serious and critical); tools/test_dynres.c sets it

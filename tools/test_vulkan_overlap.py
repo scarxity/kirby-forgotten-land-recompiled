@@ -58,7 +58,26 @@ int main(void) {
         assert(w == (f == 20 ? 0 : f - 1) && d == f);
         if (w) done = w;  // (the wait completes it)
     }
-    puts("PASS: overlap_defer - first fence, defer / wait-previous, done fences, repeats, older fences, two in flight");
+    // Kirby's actual sequence: scene work, Present, a timestamp-only tail.
+    // The tail must not turn one frame into two and serialize CPU with GPU.
+    d = 0; done = 0;
+    for (uint64_t frame = 1; frame < 20; ++frame) {
+        uint64_t work = frame * 10;
+        uint64_t w = overlap_defer_group(work, done, &d, 0);
+        assert(w == (frame == 1 ? 0 : work - 7));
+        if (w) done = w;
+        assert(d == work);
+        assert(overlap_defer_group(work + 2, done, &d, work) == 0 && d == work + 2);
+        assert(overlap_defer_group(work + 3, done, &d, work) == 0 && d == work + 3);
+    }
+    // Repeating a tail still performs a real wait. An older frame is not
+    // swallowed by a newer frame's group, and complete groups are cleared.
+    uint64_t tail = d;
+    assert(overlap_defer_group(tail, done, &d, tail - 3) == tail && d == 0);
+    d = 80;
+    assert(overlap_defer_group(100, 50, &d, 90) == 80 && d == 100);
+    assert(overlap_defer_group(102, 102, &d, 100) == 0 && d == 0);
+    puts("PASS: overlap_defer - frame groups, timestamp tails, real repeat/older waits, at most two frames in flight");
 }
 '''
 
@@ -67,6 +86,7 @@ decide_harness = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

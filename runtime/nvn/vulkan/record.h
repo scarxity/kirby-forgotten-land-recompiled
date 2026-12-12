@@ -10,11 +10,11 @@
 #pragma once
 #include "vk.h"
 
-// Submissions in flight (exec.c's ring of Sub slots; the recorder's descriptor pools follow them). A frame is ~10
-// submissions with the render thread (LARECOMP_CHUNK_PASSES) plus the window's; with the game's frame fence waited
-// one frame late (exec.c overlap_on) two frames are queued, so 8 slots would have had sub() wait for the GPU on
-// every slot reuse within the frame. 24: two frames and a margin.
-#define VK_SUBS 24
+// Submissions in flight (exec.c's Sub slots and the recorder's descriptor pools).
+// Kirby with RT and DLSS uses 14 or more submissions per frame. The old 24 slots
+// could not hold two such frames and forced waits mid-frame, defeating overlap.
+// 48 retains two busy frames plus a margin; game fences still bound frame latency.
+#define VK_SUBS 48
 
 // ---- start / mode (exec.c vk_exec_init, before any command)
 void rec_init(bool prof);
@@ -59,6 +59,7 @@ uint64_t rec_presents_queued(void);
 // Everything queued so far is recorded and submitted (the translating thread): before vkDeviceWaitIdle, before
 // recording into a command buffer directly (ImGui), before using the queue outside the ring.
 void rec_drain(void);
+void rec_drain_commands(void);   // (translating thread) finish recorded packets without waiting for presents
 void rec_drain_published(void);  // (any thread, exit) what the translating thread had published so far
 // Quitting (device.c backend_quit, after rq_stop; any thread): from now on the recorder makes no driver call - the
 // packets it still has or gets are dropped, so nothing is submitted or presented after the window closed - and this
@@ -131,6 +132,7 @@ void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout layou
                             const VkImageSubresourceRange *rg);
 void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayout layout, const VkClearDepthStencilValue *c,
                                    uint32_t n, const VkImageSubresourceRange *rg);
+void rec_CmdFillBuffer(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t value);
 void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy *r);
 void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n, const VkImageCopy *r);
 void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t n, const VkImageBlit *r,
@@ -142,3 +144,9 @@ void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl,
 void rec_CmdExecuteCommands(VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *cbs);  // (secondaries, ended, of a pool of the caller's)
 void rec_CmdResetQueryPool(VkCommandBuffer cb, VkQueryPool pool, uint32_t first, uint32_t n);
 void rec_CmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2 stage, VkQueryPool pool, uint32_t query);
+// A function of the caller's, made in order with the packets around it: fn(cb, a copy of the size bytes at data). For
+// commands without a packet of their own (ray-traced shadows: transform feedback, acceleration-structure builds and
+// the pass that traces them, exec.c rt_shadow_*). It runs on the recorder thread (at once with the recorder off), so
+// it may only touch what the caller leaves alone until the submission is done. Records into cb, never into rec_*.
+typedef void (*RecCallFn)(VkCommandBuffer cb, const void *data);
+void rec_CmdCall(VkCommandBuffer cb, RecCallFn fn, const void *data, uint32_t size);

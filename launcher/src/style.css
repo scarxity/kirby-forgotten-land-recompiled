@@ -90,6 +90,7 @@ body:not([data-page='home']) #bg .scrim { background: rgba(20, 12, 36, 0.55); }
 .field select { padding: 6px 8px; border-radius: 8px; border: 1px solid var(--glass-line); background: rgba(20, 12, 36, 0.7); color: var(--ink); font: inherit; }
 .field input[type='checkbox'] { width: 18px; height: 18px; accent-color: var(--accent); }
 .field.off { opacity: 0.55; }
+.field .hint { display: block; margin-top: 3px; max-width: 46ch; font-size: 12.5px; line-height: 1.35; color: var(--ink-soft); }
 .field output { width: 3.2em; text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-soft); }
 .field input[type='range'] { width: 170px; }
 .tabs { display: flex; flex-wrap: wrap; gap: 4px; }

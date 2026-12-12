@@ -51,6 +51,55 @@
       "defaults": { "resolution": "match" }
     },
     {
+      "id": "upscaler", "label": "Upscaler",
+      "help": "How a lower resolution is scaled up to your screen. NVIDIA DLSS (GeForce RTX) rebuilds the picture from several frames and sets the resolution itself, by its mode; it needs kfl_dlss.dll and NVIDIA's nvngx_dlss.dll next to the game. Without them, or without an RTX card, the game uses AMD FSR 1.",
+      "choices": [
+        { "label": "Automatic for this GPU", "set": { "upscaler": "auto" } },
+        { "label": "AMD FSR 1", "set": { "upscaler": "fsr1" } },
+        { "label": "NVIDIA DLSS Quality", "set": { "upscaler": "dlss", "dlss_mode": "quality" } },
+        { "label": "NVIDIA DLSS Balanced", "set": { "upscaler": "dlss", "dlss_mode": "balanced" } },
+        { "label": "NVIDIA DLSS Performance", "set": { "upscaler": "dlss", "dlss_mode": "performance" } },
+        { "label": "NVIDIA DLAA", "set": { "upscaler": "dlss", "dlss_mode": "dlaa" } }
+      ],
+      "defaults": { "upscaler": "auto" }
+    },
+    {
+      "id": "raytraced_shadows", "label": "Ray-traced shadows",
+      "help": "Traces the opaque shadow casters with the graphics card's ray tracing cores (NVIDIA RTX 20, AMD RX 6000 or newer). Leaves and grass keep their usual shadows. Without ray tracing the game uses its usual shadows.",
+      "choices": [
+        { "label": "Off", "set": { "raytraced_shadows": "0" } },
+        { "label": "On", "set": { "raytraced_shadows": "1" } }
+      ],
+      "defaults": { "raytraced_shadows": "0" }
+    },
+    {
+      "id": "soft_rt_shadows", "label": "Soft ray-traced shadows",
+      "help": "Keeps shadows sharp near the object casting them and softens them farther away. Requires Ray-traced shadows and uses more GPU time.",
+      "choices": [
+        { "label": "Off", "set": { "soft_rt_shadows": "0" } },
+        { "label": "On", "set": { "soft_rt_shadows": "1" } }
+      ],
+      "defaults": { "soft_rt_shadows": "0" }
+    },
+    {
+      "id": "rt_indirect", "label": "Ray-traced indirect lighting",
+      "help": "Adds diffuse light bounced from nearby visible surfaces. Requires Ray-traced shadows and uses more GPU time.",
+      "choices": [
+        { "label": "Off", "set": { "rt_indirect": "0" } },
+        { "label": "On", "set": { "rt_indirect": "1" } }
+      ],
+      "defaults": { "rt_indirect": "0" }
+    },
+    {
+      "id": "rt_reflections", "label": "Ray-traced reflections",
+      "help": "Reflects nearby visible surfaces and uses the environment for the remaining reflections. Requires Ray-traced shadows and uses more GPU time.",
+      "choices": [
+        { "label": "Off", "set": { "rt_reflections": "0" } },
+        { "label": "On", "set": { "rt_reflections": "1" } }
+      ],
+      "defaults": { "rt_reflections": "0" }
+    },
+    {
       "id": "volume", "label": "Volume",
       "help": "How loud the game is.",
       "slider": { "key": "volume", "min": 0, "max": 1, "step": 0.05, "format": "%.2f" }

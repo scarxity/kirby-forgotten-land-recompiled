@@ -30,6 +30,10 @@ with tempfile.TemporaryDirectory() as directory:
                   ('auto', {'LC_ALL': 'ja_JP.UTF-8'}, 'ja'), ('auto', {'LC_ALL': 'C'}, 'en-US'),
                   ('auto', {'LC_ALL': 'pt_BR.UTF-8'}, 'en-US')]
     count = 0
+    # Windows/macOS use preferred UI languages, not LANG=C. Unknown settings
+    # select that host language; the test must not assume an English machine.
+    host_language = subprocess.run([str(exe), 'language-auto'], check=True,
+                                   capture_output=True, text=True).stdout.strip()
     for newline in ['\n', '\r\n']:
         for setting, locale, code in cases:
             ini = directory / 'test.ini'
@@ -38,7 +42,8 @@ with tempfile.TemporaryDirectory() as directory:
             ini.write_bytes((newline.join(lines) + newline).encode())
             env = dict(os.environ, LARECOMP_SETTINGS=str(ini), LC_ALL='', LC_MESSAGES='', LANG='C')
             env.update(locale)
-            subprocess.run([str(exe), code], env=env, check=True, capture_output=True)
+            effective = host_language if setting == 'unknown' and not sys.platform.startswith('linux') else code
+            subprocess.run([str(exe), effective], env=env, check=True, capture_output=True)
             saved = ini.read_text()
             expected = 'auto' if setting in ['auto', 'unknown'] else setting if setting == 'pt-BR' else code  # (the menus' only)
             assert f'language = {expected}\n' in saved
@@ -74,4 +79,27 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run([str(exe), 'res-chosen'], env=dict(os.environ, LARECOMP_SETTINGS=str(ini)), check=True, capture_output=True)
         assert f'shadows = {saved}\n' in ini.read_text(), (lines, ini.read_text())
         count += 1
-    print(f'{count} parser, locale, upscaler / resolution default and roundtrip cases passed (LF/CRLF)')
+    # Light cost and HDR caps must round-trip independently from effect strengths.
+    for budget in ('4', '8', '16', 'all', 'invalid'):
+        for peak in ('natural', 'balanced', 'bright', 'off', 'invalid'):
+            for quality in ('low', 'medium', 'high'):
+                ini = directory / 'test.ini'
+                ini.write_text(f'resolution = 1x\nrt_light_budget = {budget}\nrt_light_peak = {peak}\n'
+                               f'rt_light_shadow_quality = {quality}\nrt_local_light_strength = high\n'
+                               'rt_reflection_strength = low\nrt_indirect_strength = medium\n')
+                subprocess.run([str(exe), 'res-chosen'],env=dict(os.environ,LARECOMP_SETTINGS=str(ini)),
+                               check=True,capture_output=True)
+                saved=ini.read_text()
+                assert f'rt_light_budget = {"8" if budget=="invalid" else budget}\n' in saved
+                assert f'rt_light_peak = {"balanced" if peak=="invalid" else peak}\n' in saved
+                assert f'rt_light_shadow_quality = {quality}\n' in saved
+                assert 'rt_local_light_strength = high\n' in saved and 'rt_reflection_strength = low\n' in saved
+                assert 'rt_indirect_strength = medium\n' in saved
+                count+=1
+    for selected in (None, '0', '1'):
+        ini=directory/'test.ini'
+        ini.write_text('resolution = 1x\n'+('' if selected is None else f'rt_fire_stability = {selected}\n'))
+        subprocess.run([str(exe),'res-chosen'],env=dict(os.environ,LARECOMP_SETTINGS=str(ini)),check=True,capture_output=True)
+        assert f'rt_fire_stability = {"1" if selected is None else selected}\n' in ini.read_text()
+        count+=1
+    print(f'{count} settings cases passed, including independent RT caps and selective particle stability (LF/CRLF)')

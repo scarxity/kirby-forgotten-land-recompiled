@@ -172,7 +172,8 @@ function settingRow(r, value, off) {
     choice: () => `<select ${key}>${r.options.map(([val, name]) => `<option value="${esc(val)}" ${val === v ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>`,
     slider: () => `<input type="range" min="${r.min}" max="${r.max}" step="${r.step}" ${key} value="${esc(v)}" /><output>${pct(v)}</output>`,
   }[r.kind]();
-  return `<label class="field ${off ? 'off' : ''}"><span>${esc(r.label)}</span>${control}</label>`;
+  const label = r.hint ? `<span>${esc(r.label)}<small class="hint">${esc(r.hint)}</small></span>` : `<span>${esc(r.label)}</span>`;
+  return `<label class="field ${off ? 'off' : ''}">${label}${control}</label>`;
 }
 
 // the tab's rows, a card per section of the in-game menu

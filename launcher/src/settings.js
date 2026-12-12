@@ -23,20 +23,51 @@ export const ROWS = [
   {
     key: 'resolution', label: 'Resolution', tab: 'graphics', section: 'Rendering', kind: 'choice',
     options: [['25%', '25%'], ['50%', '50%'], ['75%', '75%'], ['match', 'Match display'], ['1x', '1x'], ['2x', '2x'], ['3x', '3x'], ['4x', '4x']],
-    // "auto" is the GPU's default, which is Match display on every GPU today; 5x and up were removed
-    default: 'auto', needs: { key: 'dynamic_resolution', is: '0' },
+    // "auto" is the GPU's default, which is Match display on every GPU today; 5x and up were removed.
+    // (DLSS sets the resolution itself, by its mode: Resolution and Dynamic resolution are set aside, as in the game)
+    default: 'auto', needs: [{ key: 'dynamic_resolution', is: '0' }, { key: 'upscaler', not: 'dlss' }],
     read: (raw) => {
       const n = parseInt(raw, 10);
       return raw === '67%' ? '75%' : n > 4 ? '4x' : n >= 1 ? `${n}x` : 'match';
     },
   },
-  { key: 'dynamic_resolution', label: 'Dynamic resolution', tab: 'graphics', section: 'Rendering', kind: 'toggle', default: '0' },
-  { key: 'dynamic_min', label: 'Minimum resolution', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['360', '360p'], ['540', '540p'], ['720', '720p']], default: '540', needs: { key: 'dynamic_resolution', is: '1' } },
+  { key: 'dynamic_resolution', label: 'Dynamic resolution', tab: 'graphics', section: 'Rendering', kind: 'toggle', default: '0', needs: { key: 'upscaler', not: 'dlss' } },
+  { key: 'dynamic_min', label: 'Minimum resolution', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['360', '360p'], ['540', '540p'], ['720', '720p']], default: '540', needs: [{ key: 'dynamic_resolution', is: '1' }, { key: 'upscaler', not: 'dlss' }] },
   // "auto": FSR 1 on a discrete GPU, Bilinear on an integrated one. The launcher cannot tell which, so it says so.
-  { key: 'upscaler', label: 'Upscaler', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['auto', 'Automatic for this GPU'], ['bilinear', 'Bilinear'], ['fsr1', 'AMD FSR 1']], default: 'auto', read: () => 'fsr1' },
+  {
+    key: 'upscaler', label: 'Upscaler', tab: 'graphics', section: 'Rendering', kind: 'choice',
+    options: [['auto', 'Automatic for this GPU'], ['bilinear', 'Bilinear'], ['fsr1', 'AMD FSR 1'], ['dlss', 'NVIDIA DLSS']], default: 'auto', read: () => 'fsr1',
+    hint: 'NVIDIA DLSS (GeForce RTX) rebuilds the picture from several frames and sets the resolution itself, by the DLSS mode. It needs kfl_dlss.dll and NVIDIA\'s nvngx_dlss.dll next to the game and takes effect the next time the game starts; without them, or without an RTX card, the game uses AMD FSR 1.',
+  },
+  {
+    key: 'dlss_mode', label: 'DLSS mode', tab: 'graphics', section: 'Rendering', kind: 'choice',
+    options: [['quality', 'Quality'], ['balanced', 'Balanced'], ['performance', 'Performance'], ['ultra_performance', 'Ultra Performance'], ['dlaa', 'DLAA']],
+    default: 'quality', needs: { key: 'upscaler', is: 'dlss' },
+    hint: 'The resolution DLSS draws at: Quality two thirds of the display\'s, Balanced 58%, Performance half, Ultra Performance a third. DLAA draws at the display\'s resolution and only smooths edges.',
+  },
   { key: 'antialias', label: 'Anti-aliasing', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['off', 'Off'], ['smaa', 'SMAA']], default: 'off', read: () => 'smaa' },
   { key: 'ambient_occlusion', label: 'Ambient occlusion', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['switch', 'Default'], ['high', 'High'], ['off', 'Off']], default: 'switch' },
   { key: 'shadows', label: 'Shadows', tab: 'graphics', section: 'Rendering', kind: 'choice', options: [['off', 'Off'], ['0.5x', '0.5x'], ['default', 'Default'], ['2x', '2x'], ['3x', '3x'], ['4x', '4x']], default: 'default', read: (raw) => (raw === 'high' ? '2x' : 'default') },
+  {
+    key: 'raytraced_shadows', label: 'Ray-traced shadows', tab: 'graphics', section: 'Ray tracing', kind: 'toggle', default: '0',
+    needs: { key: 'shadows', not: 'off' },
+    hint: 'Traces the opaque shadow casters with the GPU\'s ray tracing cores (NVIDIA RTX 20, AMD RX 6000 or newer), at any Shadows size. Leaves and grass keep their usual shadows. Takes effect the next time the game starts; without ray tracing the game uses its usual shadows.',
+  },
+  {
+    key: 'soft_rt_shadows', label: 'Soft ray-traced shadows', tab: 'graphics', section: 'Ray tracing', kind: 'toggle', default: '0',
+    needs: [{ key: 'raytraced_shadows', is: '1' }, { key: 'shadows', not: 'off' }],
+    hint: 'Keeps shadows sharp near the object casting them and softens them farther away. Uses more GPU time.',
+  },
+  {
+    key: 'rt_indirect', label: 'Ray-traced indirect lighting', tab: 'graphics', section: 'Ray tracing', kind: 'toggle', default: '0',
+    needs: [{ key: 'raytraced_shadows', is: '1' }, { key: 'shadows', not: 'off' }],
+    hint: 'Adds diffuse light bounced from nearby visible surfaces. Uses more GPU time.',
+  },
+  {
+    key: 'rt_reflections', label: 'Ray-traced reflections', tab: 'graphics', section: 'Ray tracing', kind: 'toggle', default: '0',
+    needs: [{ key: 'raytraced_shadows', is: '1' }, { key: 'shadows', not: 'off' }],
+    hint: 'Reflects nearby visible surfaces and uses the environment for the remaining reflections. Uses more GPU time.',
+  },
   { key: 'frame_interp', label: 'Frame Generation', tab: 'graphics', section: 'Experimental', kind: 'toggle', default: '0' },
 
   { key: 'volume', label: 'Volume', tab: 'audio', section: 'Volume', kind: 'slider', min: 0, max: 1, step: 0.05, default: '1.00' },
@@ -74,10 +105,10 @@ export function valueOf(row, ini, prefs) {
   if (row.options.some(([v]) => v === raw)) return raw;
   return row.read?.(raw) ?? row.default;
 }
+// (needs: one condition, or a list that must all hold)
 export function enabled(row, value) {
-  const n = row.needs;
-  if (!n) return true;
-  return 'is' in n ? value(n.key) === n.is : value(n.key) !== n.not;
+  const needs = row.needs ? [row.needs].flat() : [];
+  return needs.every((n) => ('is' in n ? value(n.key) === n.is : value(n.key) !== n.not));
 }
 
 // What to store for a value the page picked: [where, key, stored value]

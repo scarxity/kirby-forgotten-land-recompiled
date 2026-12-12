@@ -192,6 +192,7 @@ static void *run(void *arg) {
 }
 
 static void stats_init(void);
+static void presenter_quit(void);
 void rec_init(bool prof_on) {
     if (on >= 0) return;
     prof = prof_on;
@@ -286,10 +287,14 @@ static void drain_to(uint64_t upto, uint64_t *n, uint64_t *ns) {
                           (unsigned long long)((upto - at) / 1024));
     }
 }
-void rec_drain(void) {
+void rec_drain_commands(void) {
     if (on <= 0) return;
     publish();
     drain_to(wpos, &st_t.drains, &st_t.drain_ns);
+}
+void rec_drain(void) {
+    if (on <= 0) return;
+    rec_drain_commands();
     rec_wait_presents(presents_queued);  // (and the presenter's: the queue is idle)
 }
 void rec_drain_published(void) {
@@ -304,6 +309,7 @@ void rec_quit(void) {
     if (on <= 0) return;
     atomic_store(&quitting, true);
     rec_drain_published();  // (the packet it is in finishes; the rest are skipped)
+    presenter_quit();      // no queued present may enter the driver during device/library teardown
 }
 
 // ================================================================== stats
@@ -626,18 +632,27 @@ static pthread_cond_t cv_pq = PTHREAD_COND_INITIALIZER;
 static void present_now(const PresentArgs *a);
 static void *presenter(void *arg) {
     (void)arg;
+    rq_watch(NULL, 0);
     pthread_mutex_lock(&mu);
     for (;;) {
         while (pq_tail == pq_head) pthread_cond_wait(&cv_pq, &mu);
         PresentArgs a = pq[pq_tail % 8];
         pthread_mutex_unlock(&mu);
-        if (a.not_before > NOW()) plat_sleep_until_ns(a.not_before);
-        present_now(&a);
+        if (!atomic_load_explicit(&quitting, memory_order_acquire)) {
+            if (a.not_before > NOW()) plat_sleep_until_ns(a.not_before);
+            if (!atomic_load_explicit(&quitting, memory_order_acquire)) present_now(&a);
+        }
         pthread_mutex_lock(&mu);
         pq_tail++;
         pthread_cond_broadcast(&cv_done);  // (present_run waiting for room; presents_done's waiters)
     }
     return NULL;
+}
+static void presenter_quit(void) {
+    uint64_t start = NOW();
+    pthread_mutex_lock(&mu);
+    while (pq_tail != pq_head && NOW() - start < 5000000000ull) timed_wait(&cv_done, 2000000);
+    pthread_mutex_unlock(&mu);
 }
 static void present_run(const void *p) {
     const PresentArgs *a = p;
@@ -726,6 +741,15 @@ bool rec_present_recreate(void) { return atomic_exchange_explicit(&present_recre
 CMD_ARGS(CmdDispatch, uint32_t x, y, z;)
 static void CmdDispatch_run(const void *p) { const CmdDispatchArgs *a = p; vkCmdDispatch(a->cb, a->x, a->y, a->z); }
 void rec_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) { CMD_QUEUE(CmdDispatch, cb, x, y, z); }
+
+CMD_ARGS(CmdFillBuffer, VkBuffer buffer; VkDeviceSize offset, size; uint32_t value;)
+static void CmdFillBuffer_run(const void *p) {
+    const CmdFillBufferArgs *a=p;
+    vkCmdFillBuffer(a->cb,a->buffer,a->offset,a->size,a->value);
+}
+void rec_CmdFillBuffer(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, uint32_t value) {
+    CMD_QUEUE(CmdFillBuffer,cb,buffer,offset,size,value);
+}
 
 CMD_ARGS(CmdBindIndexBuffer, VkBuffer buf; VkDeviceSize off; VkIndexType type;)
 static void CmdBindIndexBuffer_run(const void *p) { const CmdBindIndexBufferArgs *a = p; vkCmdBindIndexBuffer(a->cb, a->buf, a->off, a->type); }
@@ -925,6 +949,21 @@ void rec_CmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, VkShaderS
     CmdPushConstantsArgs *a = push(CmdPushConstants_run, sizeof *a, size);
     *a = (CmdPushConstantsArgs){cb, layout, stages, off, size};
     memcpy(after(a, sizeof *a), data, size);
+    commit();
+    ENQ_END();
+}
+
+CMD_ARGS(CmdCall, RecCallFn fn; uint32_t size;)  // then the caller's bytes
+static void CmdCall_run(const void *p) {
+    const CmdCallArgs *a = p;
+    a->fn(a->cb, after(a, sizeof *a));
+}
+void rec_CmdCall(VkCommandBuffer cb, RecCallFn fn, const void *data, uint32_t size) {
+    if (on <= 0) { fn(cb, data); return; }
+    ENQ_T0();
+    CmdCallArgs *a = push(CmdCall_run, sizeof *a, AL16(size));
+    *a = (CmdCallArgs){cb, fn, size};
+    if (size) memcpy(after(a, sizeof *a), data, size);
     commit();
     ENQ_END();
 }

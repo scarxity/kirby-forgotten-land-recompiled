@@ -50,8 +50,13 @@ typedef struct {
     bool flip_y;            // lower-left window origin
     bool flip_x;            // mirror the image left to right (mirror mode's scene composite). (In the padding
                             // after flip_y: keys without it hash as before - shader caches stay valid.)
+    bool capture_clip_position; // Vulkan transform feedback uses one free vertex varying to write projected positions.
     uint32_t vs_out_mask;   // fragment: varyings the vertex shader provides
     uint8_t glsl;           // emit Vulkan GLSL (see the contract above) instead of MSL
+    uint8_t soft_shadow_receiver; // Kirby's verified light-space receiver (Vulkan fragment only)
+    uint8_t rt_lighting_flags;    // KIRBY_RT_* effects enabled for this receiver
+    uint8_t rt_capture_emission;  // Record a visible luminous fragment from this 3D effect draw.
+    uint16_t rt_emitter_center; // Verified particle center profile (high byte), free varying + 1 (low byte).
     // (GLSL) texture slots bound to unsigned / signed integer views: declared usampler / isampler, the texel's raw
     // bits in the registers as Maxwell gives them. (A float sampler on an integer view is undefined: NVIDIA returns
     // the raw bits, other drivers need not.)
@@ -142,6 +147,10 @@ extern bool maxwell_gmem_fs_miss;
 // variables form's pipelines (#526).
 extern bool maxwell_glsl_stack_vars;
 extern bool maxwell_glsl_structured;  // (the backend's default for this GPU: LARECOMP_VK_STATIC_STACKS / _STRUCTURE override)
+// Effective control flow, also part of the translation-cache key (bit 0: static
+// reconvergence stacks; bit 1: structured blocks). RT receivers benefit from
+// avoiding a large register state machine around inline ray queries.
+uint32_t maxwell_glsl_flow_mode(const ShaderKey *key, int stage);
 extern bool maxwell_glsl_push;  // (the backend's default: c1 inlined + push constants; LARECOMP_VK_INLINE_C1 / _PUSH_CB override)
 // (GLSL) fmin / fmax / saturate as the GPU's own min / max / clamp instead of the helpers that test for NaN: for GPUs
 // whose min / max return the operand that isn't NaN and whose clamp to [0, 1] saturates NaN to 0 (Adreno, as D3D
@@ -152,6 +161,7 @@ extern bool maxwell_glsl_fast_minmax;
 // shaders (Turnip on Adreno 6xx lists compute only; subgroupShuffleXor there hung the GPU). The backend's default
 // (exec.c); LARECOMP_VK_QUAD_DERIV overrides.
 extern bool maxwell_glsl_quad_deriv;
+extern bool maxwell_glsl_emitter_reduce;
 // (GLSL) the fragment shaders' HSV recolour (Cosmetics colours: ltint[0].w < 0) behind the specialization constant
 // RECOLOUR (false unless the pipeline is built for it, exec.c): unused, its code still cost Turnip on an Adreno 650 40%
 // of the house's lit pass. The backend's default (exec.c: Adreno, Mali); LARECOMP_VK_TINT_BRANCH overrides.
