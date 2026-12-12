@@ -3,7 +3,8 @@
 DLSS Super Resolution for the Vulkan renderer on Windows with an NVIDIA RTX GPU: Graphics, Upscaler "NVIDIA DLSS" and
 "DLSS mode" in the launcher and the in-game menu (`upscaler = dlss`, `dlss_mode = quality | balanced | performance |
 ultra_performance | dlaa`). It needs `kfl_dlss.dll` and NVIDIA's `nvngx_dlss.dll` next to the game (built and copied
-below; neither ships) and takes effect at the next start. The mode sets the render size (two thirds, 58%, half, a
+below; neither ships). Upscaler and mode changes apply during play when the bridge was available at startup;
+installing the DLLs requires a restart. The mode sets the render size (two thirds, 58%, half, a
 third of the display's, or all of it for DLAA); the Resolution and Dynamic resolution settings are set aside then.
 Where DLSS can't run (no bridge, no RTX card, an old driver) the game uses the Resolution setting and AMD FSR 1.
 `LARECOMP_DLSS=1` / `0` overrides the setting; with `1` the Resolution setting stays the render size (tests).
@@ -67,8 +68,9 @@ v310.9.16), in one folder with the SDK's layout:
 tools\dlss_bridge\build.cmd <SDK folder> <folder holding vulkan\vulkan.h>
 ```
 
-The defaults are `..\Kirby-Build-Tools\nvidia-dlss-sdk-310.9.16` and MSYS2's `ucrt64\include` next to it. The result
-is `build\dlss\kfl_dlss.dll` with `nvngx_dlss.dll` copied beside it: put both next to `ForgottenLandRecomp.exe`.
+Pass the two folders explicitly, or set `DLSS_SDK` to the NGX SDK folder and `VULKAN_SDK` to a Vulkan SDK installation.
+The second argument is the folder containing `vulkan\vulkan.h` (for example MSYS2's `ucrt64\include`). The result is
+`build\dlss\kfl_dlss.dll` with `nvngx_dlss.dll` copied beside it: put both next to `ForgottenLandRecomp.exe`.
 
 ## Trying it
 

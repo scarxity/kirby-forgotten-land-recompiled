@@ -1,6 +1,6 @@
-// NVIDIA DLSS Super Resolution (Windows, NVIDIA RTX): kfl_dlss.dll next to the executable (dlss_bridge.h,
-// tools/dlss_bridge). Stage 1: the bridge is loaded, NGX starts on the game's device and says whether DLSS can run and
-// at which render sizes; nothing is upscaled with it yet. LARECOMP_DLSS=1 asks for it.
+// NVIDIA DLSS Super Resolution (Windows, NVIDIA RTX): optional bridge and NGX
+// capability setup. exec.c supplies camera/object motion, reconstruction bias
+// and the per-frame upscale. See docs/dlss.md and tools/dlss_bridge.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

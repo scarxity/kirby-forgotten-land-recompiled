@@ -16,6 +16,14 @@ Versions are tagged `vX.Y.Z`. Small fixes bump the last number; features and lar
   and keeps the HUD steady with a current-color mask. Resets history on scene changes and uses spatial scaling
   for new frames when motion data is unavailable. Needs `kfl_dlss.dll` and NVIDIA's `nvngx_dlss.dll` next to the game
   (docs/dlss.md).
+- **Dynamic ray-traced light (experimental):** current-frame emissive effects illuminate nearby surfaces with
+  geometry-tested shadows. Different-colored emitters remain independent; recurring warm particle layers can
+  compensate rapid layer-count changes without retaining a light after it disappears. Each RT effect has its own
+  strength control; local light count, shadow samples and an HDR ceiling are independently adjustable.
+  See [Ray tracing](docs/ray-tracing.md) for limitations and validation scope.
+- **Renderer stability:** growable shader/pipeline indexes avoid full-table lookup hangs. Already-completed GPU
+  submissions no longer trigger redundant waits, and timestamp-only query tails keep resource-writing command
+  lists on their original synchronization path.
 
 ## 0.5.0
 
