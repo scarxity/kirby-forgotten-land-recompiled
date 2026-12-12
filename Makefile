@@ -294,7 +294,9 @@ $(B)/inc/shader_variants.inc: runtime/nvn/shader_variants.txt
 $(B)/rt/nvn/shader_prep.o: $(B)/inc/shader_variants.inc
 $(B)/rt/nvn/shader_prep.o: RTFLAGS += -I$(B)/inc
 # the shader translator's id: part of the shader caches' tag (shader_cache_tag), so a changed translator rebuilds them
-TRANSLATOR_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h
+TRANSLATOR_SRCS := runtime/nvn/maxwell/translate.c runtime/nvn/maxwell/shader.h runtime/nvn/maxwell/kirby_shadow_receivers.h \
+                   runtime/nvn/vulkan/rt_soft_shadow.h runtime/nvn/vulkan/rt_secondary_ray.h runtime/nvn/vulkan/rt_indirect_lighting.h \
+                   runtime/nvn/vulkan/rt_local_lights.h runtime/nvn/vulkan/rt_light_limits.h
 TRANSLATOR_ID := $(shell cat $(TRANSLATOR_SRCS) | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-12)
 $(B)/rt/nvn/shader_prep.o: $(TRANSLATOR_SRCS)
 $(B)/rt/nvn/shader_prep.o: RTFLAGS += -DSHADER_TRANSLATOR_ID='"$(TRANSLATOR_ID)"'
@@ -468,5 +470,55 @@ build/test_shaders: tools/test_shaders.m runtime/nvn/maxwell/translate.c runtime
 	clang -O1 -fobjc-arc -framework Metal -framework Foundation -o $@ tools/test_shaders.m runtime/nvn/maxwell/translate.c
 
 # the CI checks (make ci-test, make verify) and the static checks (make verify-selftest)
+ifneq ($(filter windows linux,$(PLATFORM)),)
+RAY_QUERY_TEST := $(B)/test-ray-query$(if $(filter windows,$(PLATFORM)),.exe)
+RAY_QUERY_LIBS := $(if $(filter windows,$(PLATFORM)),-lvulkan-1 -lshaderc_shared,-lvulkan $(SHADERC))
+
+$(B)/ray_query_test.o: tools/test_ray_query.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_capture_test.o: tools/test_rt_capture.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_facing_test.o: tools/test_rt_facing.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/dlss_inputs_test.o: tools/test_dlss_inputs.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_lights_test.o: tools/test_rt_lights.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_query_equivalence_test.o: tools/test_rt_query_equivalence.c tools/rt_query_reference.h $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_light_limits_test.o: tools/test_rt_light_limits.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_fire_stability_test.o: tools/test_rt_fire_stability.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(RAY_QUERY_TEST): $(B)/ray_query_test.o $(B)/rt_capture_test.o $(B)/rt_facing_test.o $(B)/dlss_inputs_test.o $(B)/rt_lights_test.o \
+                   $(B)/rt_query_equivalence_test.o $(B)/rt_light_limits_test.o $(B)/rt_fire_stability_test.o \
+                   $(B)/rt/nvn/maxwell/translate.o \
+                   $(addprefix $(B)/rt/nvn/vulkan/,rt_acceleration.o rt_capture.o rt_shadow.o rt_shadow_map.o rt_light_tracking.o rt_light_resolve.o dlss_mv.o vma.o)
+	$(CXX) -fuse-ld=lld -o $@ $^ $(if $(DEPS),-L$(DEPS)/lib) $(RAY_QUERY_LIBS) -lm
+
+.PHONY: build-test-ray-query test-ray-query
+build-test-ray-query: $(RAY_QUERY_TEST)
+
+test-ray-query: $(RAY_QUERY_TEST)
+	./$(RAY_QUERY_TEST)
+	./$(RAY_QUERY_TEST) --capture || test $$? -eq 77
+endif
+
 include tools/ci/ci.mk
 include tools/verify/verify.mk

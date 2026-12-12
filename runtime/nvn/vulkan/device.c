@@ -17,6 +17,8 @@
 #include "vk.h"
 #include "../../platform.h"
 #include "record.h"
+#include "rt_shadow.h"
+#include "dlss.h"
 #include "../output_scale.h"
 #include "../renderer.h"
 #include "../pace.h"
@@ -236,7 +238,7 @@ static void create_instance(void) {
 #endif
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
-    const char *ext[16];
+    const char *ext[32];
     uint32_t n_ext = 0;
     for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
     bool strict = getenv("LARECOMP_VK_VALIDATION_STOP") != NULL;
@@ -247,8 +249,9 @@ static void create_instance(void) {
     vkEnumerateInstanceExtensionProperties(NULL, &nie, ie);
     bool utils = false;  // (the driver's: the address-binding report for vk_device_fault_report goes through it)
     for (uint32_t i = 0; i < nie; i++) utils |= !strcmp(ie[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-    free(ie);
     if (validate || utils) ext[n_ext++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+    n_ext = vk_dlss_add_extensions(false, ext, n_ext, 32, ie, nie);  // (NVIDIA DLSS: what NGX needs, dlss.c)
+    free(ie);
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "LARecomp",
                              .pEngineName = "LARecomp", .apiVersion = VK_API_VERSION_1_3};
@@ -264,7 +267,9 @@ static void create_instance(void) {
         }
         LOG("[vk] validation layer unavailable (%d); continuing without\n", r);
         ci.enabledLayerCount = 0;
-        if (!utils) ci.enabledExtensionCount--;
+        if (!utils)  // (debug utils came with the layer: out of the list, wherever the DLSS ones put it)
+            for (uint32_t i = 0; i < n_ext; i++)
+                if (!strcmp(ext[i], VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) { ext[i] = ext[--n_ext]; ci.enabledExtensionCount = n_ext; break; }
         validate = false;
         r = vkCreateInstance(&ci, NULL, &g_vk.inst);
     }
@@ -767,12 +772,45 @@ VkResult vk_create_compute_pipeline(const VkComputePipelineCreateInfo *ci, VkPip
     return vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, ci, NULL, out);
 }
 
+// Transform feedback (the extension and its feature): DLSS's object motion captures the G-buffer draws' positions
+static bool xfb_supported(VkExtensionProperties *extensions, uint32_t count) {
+    if (!has_ext(extensions, count, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) return false;
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &feedback};
+    vkGetPhysicalDeviceFeatures2(g_vk.phys, &features);
+    return feedback.transformFeedback;
+}
+
+// Ray-traced shadows: the setting (Graphics, raytraced_shadows), or LARECOMP_RT_SHADOWS=1 / 0 over it
+static bool want_rt_shadows(VkExtensionProperties *extensions, uint32_t count) {
+    const char *enabled = getenv("LARECOMP_RT_SHADOWS");
+    bool on = enabled && *enabled ? strcmp(enabled, "0") != 0 : g_settings.rt_shadows;
+    if (!on) return false;
+    bool supported = false;
+    if (vk_rt_shadow_supported(g_vk.phys, &supported) != VK_SUCCESS || !supported ||
+        !has_ext(extensions, count, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME)) {
+        LOG("[rt-shadows] Ray queries or transform feedback unavailable; using raster shadows\n");
+        return false;
+    }
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+    };
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &feedback,
+    };
+    vkGetPhysicalDeviceFeatures2(g_vk.phys, &features);
+    if (!feedback.transformFeedback)
+        LOG("[rt-shadows] Transform feedback feature unavailable; using raster shadows\n");
+    else LOG("[rt-shadows] Ray-traced shadows on (%s)\n", enabled && *enabled ? "LARECOMP_RT_SHADOWS" : "setting");
+    return feedback.transformFeedback;
+}
+
 static void create_device(void) {
     uint32_t ne = 0;
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, NULL);
     VkExtensionProperties *ep = calloc(ne, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
-    const char *ext[24];
+    const char *ext[48];
     uint32_t n_ext = 0;
     ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
@@ -833,6 +871,11 @@ static void create_device(void) {
                      has_ext(ep, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     // LARECOMP_FRAMETIME_CSV (frametime.c): when each present reached the display
     bool pw_ext = ft_wanted() && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    g_vk.rt_shadows = want_rt_shadows(ep, ne);
+    bool xfb_for_dlss = !g_vk.rt_shadows && vk_dlss_prepare() && xfb_supported(ep, ne);
+    // (NVIDIA DLSS, dlss.c: the device extensions NGX needs, appended with the others below)
+    const char *dlss_ext[16];
+    uint32_t n_dlss_ext = vk_dlss_add_extensions(true, dlss_ext, 0, 16, ep, ne);
     free(ep);
 
     // features the backend relies on (all present on current desktop drivers)
@@ -1051,7 +1094,11 @@ static void create_device(void) {
                                             .samplerMirrorClampToEdge = have12.samplerMirrorClampToEdge,
                                             .uniformAndStorageBuffer8BitAccess = have12.uniformAndStorageBuffer8BitAccess,
                                             .storageBuffer8BitAccess = have12.storageBuffer8BitAccess,
-                                            .scalarBlockLayout = have12.scalarBlockLayout, .bufferDeviceAddress = g_vk.bda, .pNext = &f13};
+                                            .scalarBlockLayout = have12.scalarBlockLayout,
+                                            .bufferDeviceAddress = g_vk.bda || (vk_dlss_prepare() && have12.bufferDeviceAddress), .pNext = &f13};
+    g_vk.rt_emitter_capture = g_vk.rt_shadows && have.features.fragmentStoresAndAtomics && have.features.shaderInt64
+                            && have12.shaderBufferInt64Atomics;
+    f12.shaderBufferInt64Atomics = g_vk.rt_emitter_capture;
     VkPhysicalDeviceVulkan11Features f11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
                                             .storageBuffer16BitAccess = have11.storageBuffer16BitAccess, .pNext = &f12};
     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE,
@@ -1102,6 +1149,7 @@ static void create_device(void) {
     b->vertexPipelineStoresAndAtomics = h->vertexPipelineStoresAndAtomics;
     b->robustBufferAccess = h->robustBufferAccess;  // guest shaders index cbufs freely: keep OOB reads harmless
     b->shaderStorageImageWriteWithoutFormat = h->shaderStorageImageWriteWithoutFormat;  // (SUST: images declared without a format)
+    b->shaderStorageImageExtendedFormats = h->shaderStorageImageExtendedFormats;  // (DLSS's RG16F motion and R8 bias images)
     g_vk.ssbo_chunks = h->fragmentStoresAndAtomics && h->vertexPipelineStoresAndAtomics && h->robustBufferAccess;
     b->shaderClipDistance = h->shaderClipDistance;
     b->geometryShader = g_vk.geometry = h->geometryShader;  // (the Mouthful Mode car, elevator and ring models)
@@ -1144,12 +1192,52 @@ static void create_device(void) {
         ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
         ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     }
+    for (uint32_t i = 0; i < n_dlss_ext; i++) {
+        bool listed = false;
+        for (uint32_t j = 0; j < n_ext; j++) listed |= !strcmp(ext[j], dlss_ext[i]);
+        if (!listed && n_ext < 40) ext[n_ext++] = dlss_ext[i];  // (room left for the ray-traced shadows' ones)
+    }
+    uint32_t normal_extension_count = n_ext;
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE, .pNext = f.pNext,
+    };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
+        .accelerationStructure = VK_TRUE, .pNext = &ray_query,
+    };
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT,
+        .transformFeedback = VK_TRUE, .pNext = &acceleration,
+    };
+    if (g_vk.rt_shadows) {
+        for (unsigned i = 0; i < VK_RT_SHADOW_EXTENSION_COUNT; ++i) ext[n_ext++] = vk_rt_shadow_extensions[i];
+        ext[n_ext++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
+        f.pNext = &feedback;
+        f12.bufferDeviceAddress = VK_TRUE;
+        g_vk.xfb = true;
+    } else if (xfb_for_dlss) {  // (DLSS alone: transform feedback for the objects' motion, no ray queries)
+        ext[n_ext++] = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
+        feedback.pNext = f.pNext;
+        f.pNext = &feedback;
+        f12.bufferDeviceAddress = VK_TRUE;
+        g_vk.xfb = true;
+    }
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+    VkResult create_result = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
+    if (create_result != VK_SUCCESS && g_vk.rt_shadows) {
+        LOG("[rt-shadows] Device creation with ray queries failed (%d); using raster shadows\n", create_result);
+        g_vk.rt_shadows = false;
+        g_vk.xfb = false;
+        f.pNext = ray_query.pNext;
+        f12.bufferDeviceAddress = g_vk.bda || (vk_dlss_prepare() && have12.bufferDeviceAddress);
+        di.enabledExtensionCount = normal_extension_count;
+        create_result = vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev);
+    }
+    VK_CHECK(create_result);
 #ifdef __ANDROID__
     volkLoadDevice(g_vk.dev);
 #endif
@@ -1165,12 +1253,15 @@ static void create_device(void) {
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
                                  .vulkanApiVersion = VK_API_VERSION_1_3,
                                  .flags = budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0};
+    if (g_vk.xfb) ai.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
 #ifdef __ANDROID__
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr, .vkGetDeviceProcAddr = vkGetDeviceProcAddr};
     ai.pVulkanFunctions = &vf;  // (VMA_DYNAMIC_VULKAN_FUNCTIONS: from what volk loaded)
 #endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
     vk_log_memory("start");
+    if (b->shaderStorageImageExtendedFormats) vk_dlss_device_ready();
+    else if (vk_dlss_wanted()) LOG("[dlss] extended storage image formats unavailable; using spatial scaling\n");
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
@@ -1727,7 +1818,8 @@ void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) 
 
 // ================================================================== game presentation (metal.m backend_present)
 // Draws the game's image into the window with the widescreen crop, then the overlay menu.
-extern void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]);
+extern void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8],
+                            uint64_t frame, uint64_t color_id, bool repeat);
 extern bool g_debug_frame;  // (exec.c; set in present_hooks, read in the render thread's present)
 void renderer_submit(void);
 void renderer_set_scale(float sx, float sy);
@@ -1900,7 +1992,7 @@ static void ip_present_mid(TexBackend *b, int m) {  // in-between m in b (the ga
     vk_ip_mid = true;
     if (vk_frame_begin(black)) {
         VkCommandBuffer cb = vk_cmd();
-        vk_present_draw(cb, b, ip_place.vx, ip_place.vy, ip_place.vw, ip_place.vh, ip_place.pv);
+        vk_present_draw(cb, b, ip_place.vx, ip_place.vy, ip_place.vw, ip_place.vh, ip_place.pv, 0, 0, false);
         menu_render((void *)cb, g_vk.sc_extent.width, g_vk.sc_extent.height);
         ip_space(ip_frame_mid);
         ip_frame_mid = true;
@@ -1968,13 +2060,39 @@ static int ip_mids(TexBackend *b, uint64_t frame) {  // (the in-betweens shown)
 
 // The GPU side of a present (the render thread when it's on, rqueue.c): the present pass, the overlay, shots.
 // frame: the number of this present (the game thread's frame when it was queued).
+// Automated live-switch regression: same settings fields the menu changes, on the
+// same render thread. Unset during normal play; isolated tests never save settings.
+static void display_test_frame(uint64_t frame) {
+    static bool initialized;
+    static const char *next;
+    if (!initialized) { initialized=true; next=getenv("LARECOMP_VIDEO_SCRIPT"); }
+    while (next && *next) {
+        unsigned long long at;
+        unsigned upscaler,mode,resolution;
+        int used=0;
+        if (sscanf(next,"%llu:%u:%u:%u%n",&at,&upscaler,&mode,&resolution,&used)!=4) { next=NULL; return; }
+        if (frame<at) return;
+        if (upscaler<=UPSCALE_DLSS && mode<N_DLSS_MODES && resolution<=RES_Q50) {
+            g_settings.upscaler=upscaler;
+            g_settings.dlss_mode=mode;
+            g_settings.res_mode=resolution;
+            LOG("[video-test] frame %llu upscaler %u mode %u resolution %u\n",(unsigned long long)frame,upscaler,mode,resolution);
+        }
+        next+=used;
+        if (*next==',') ++next;
+        else next=NULL;
+    }
+}
 void backend_present_now(NvnTexture *t, uint64_t frame) {
+    display_test_frame(frame);
+    vk_dlss_settings_changed();
     if (pp_on < 0) pp_on = getenv("LARECOMP_VK_PROF") != NULL;
     if (pp_on) pp_t = SDL_GetTicksNS();
     TexBackend *b = vk_tex(t, true);
     b->presented = true;
     ft_frame = frame, ft_repeat = rq_on() ? rq_present_is_repeat() : direct_repeat;
     vk_end_pass();
+    vk_rt_local_finish_frame();
     // the frame's work goes to the GPU now, in a submission of its own: it starts while we wait for the window's image.
     // Its GPU time is counted, and the window image's submission's from after its wait (exec.c gpu_timer_add)
     renderer_submit();
@@ -2000,6 +2118,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
                 ip_presents = ip_gaps = 0, ip_gap_max = 0;
                 memset(ip_not_made, 0, sizeof ip_not_made);
             }
+            g_interp_present_frame = renderer_exec_frame();  // (the research hooks' frame: LARECOMP_INTERP_DUMP)
             bool blend = interp_frame_end(want != INTERP_OFF);
             if (want == INTERP_ON) {
                 if (blend) interp_note_images(ip_mids(b, frame));
@@ -2062,7 +2181,7 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
         memcpy(g_shot_crop, crop, sizeof crop);
         ip_place.ok = true, ip_place.vx = (float)vx, ip_place.vy = (float)vy, ip_place.vw = (float)vw, ip_place.vh = (float)vh;
         memcpy(ip_place.pv, pv, sizeof ip_place.pv);
-        vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv);
+        vk_present_draw(cb, b, (float)vx, (float)vy, (float)vw, (float)vh, pv, frame, t->debug_id, ft_repeat);
         pp_mark(PP_BLIT);
         static long menu_at = -1;
         if (menu_at < 0) menu_at = getenv("LARECOMP_MENU_AT") ? atol(getenv("LARECOMP_MENU_AT")) : 0;
@@ -2168,6 +2287,8 @@ void backend_present_now(NvnTexture *t, uint64_t frame) {
     }
     static double mem_at = 60.0;  // (memory in steady state: a minute in, then every 10 minutes)
     if (now >= mem_at) { vk_log_memory("playing"); mem_at = now + 600.0; }
+    extern void vk_overlap_presented(void);
+    vk_overlap_presented();
 }
 
 // The game thread's side of a present: the frame counters and the per-frame hooks (input, pacing, test hooks).

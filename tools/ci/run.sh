@@ -75,6 +75,13 @@ suite_engine() {
     t windows_logs '$PY tools/test_windows_logs.py'; fi
     t simd_rounding 'clang -std=gnu11 -O1 -mfma -pthread tools/test_simd_rounding.c -lm -o build/test-simd-rounding.exe && build/test-simd-rounding.exe'
     t settings '$PY tools/test_settings.py'
+    t display_settings '$PY tools/test_display_settings.py'
+    t dlss_reactivity '$PY tools/test_dlss_reactivity.py'
+    t timing_tail '$PY tools/test_timing_tail.py'
+    t renderer_indexes '$PY tools/test_renderer_indexes.py'
+    # Compile GPU regressions on hosted runners; execution is opt-in on a
+    # ray-query-capable GPU (make test-ray-query), not a hosted CI requirement.
+    t ray_query_build 'make -j"$(nproc)" $MAKEARGS build-test-ray-query'
     t pace '$PY tools/test_pace.py'
     t led 'clang -std=gnu11 -O1 tools/test_led.c -lm -o build/test-led.exe && build/test-led.exe'
     t audio_fx 'clang -O2 tools/test_audio_fx.c -lm -o build/test-audio-fx.exe && build/test-audio-fx.exe'

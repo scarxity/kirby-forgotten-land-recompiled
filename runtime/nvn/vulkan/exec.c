@@ -20,6 +20,14 @@
 #include "shaders.h"
 #include "vk.h"
 #include "record.h"
+#include "rt_capture.h"
+#include "rt_shadow_map.h"
+#include "rt_light_tracking.h"
+#include "rt_light_resolve.h"
+#include "../maxwell/kirby_shadow_receivers.h"
+#include "dlss.h"
+#include "dlss_bridge.h"
+#include "dlss_mv.h"
 #include "../renderer.h"
 #include "../interp.h"
 #include "../hud_stats.h"
@@ -108,6 +116,22 @@ static int passes_in_sub;  // render passes in the submission being recorded (LA
 // LARECOMP_GPU_OVERLAP=0: off (the wait on the fence's own submission, as before); =1: on.
 #define VK_OVERLAP_DEFAULT 1  // on where the write watch can run (overlap_on: off by itself without page write tracking)
 static uint64_t deferred_seq;   // (seq_lock) the fence the game was told is done but whose submission wasn't waited for
+// Kirby submits a timestamp-only list immediately after Present. Its fence is
+// still part of the frame just presented, not another frame of GPU work.
+static _Atomic uint64_t overlap_work_seq, overlap_timing_seq, overlap_timing_begin;
+static _Atomic bool overlap_after_present;
+static bool overlap_frame_markers_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("LARECOMP_GPU_FRAME_MARKERS");
+        on = !e || atoi(e) != 0;
+    }
+    return on != 0;
+}
+void vk_overlap_presented(void) {
+    atomic_store_explicit(&overlap_timing_seq, 0, memory_order_release);
+    atomic_store_explicit(&overlap_after_present, true, memory_order_release);
+}
 static uint64_t stat_deferred;  // SyncWaits returned without waiting (stats)
 static uint64_t stat_snap_bytes, stat_snap_copies;  // storage copies made (snap_storage; stats, per period)
 // The overlap needs the storage write watch (snap_storage: the OS's page write tracking), the only thing that catches
@@ -204,12 +228,26 @@ void vk_wait_seq(uint64_t seq) {
     }
     VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &g_vk.timeline,
                               .pValues = &seq};
+    static long trace_at = -1;
+    if (trace_at < 0) {
+        const char *e = getenv("LARECOMP_RQ_TRACE");
+        trace_at = e ? atol(e) : 0;
+    }
+    extern uint64_t renderer_present_count(void);
+    uint64_t trace_frame = trace_at ? renderer_present_count() : 0;
+    bool trace = trace_at && trace_frame >= (uint64_t)trace_at && trace_frame < (uint64_t)trace_at + 4;
+    uint64_t trace_done = trace ? vk_completed_seq() : 0;
+    const char *trace_why = trace ? wait_why : NULL;
     uint64_t t0 = SDL_GetTicksNS();
     extern void rq_watch(const char *what, uint64_t arg);
     rq_watch("vkWaitSemaphores (GPU submission)", seq);
     VkResult r = vkWaitSemaphores(g_vk.dev, &wi, 10ull * 1000000000ull);
     rq_watch(NULL, 0);
     uint64_t waited = SDL_GetTicksNS() - t0;  // (the game thread's fence waits and the render thread's: atomic sums)
+    if (trace) LOG("[gpu-wait] frame %llu requested %llu already done %llu issued %llu submitted %llu cause %s %.3f ms\n",
+                   (unsigned long long)trace_frame, (unsigned long long)seq, (unsigned long long)trace_done,
+                   (unsigned long long)submit_seq, (unsigned long long)rec_submitted(),
+                   trace_why ? trace_why : "other", waited / 1e6);
     __atomic_fetch_add(&stat_wait_ns, waited, __ATOMIC_RELAXED);
     __atomic_fetch_add(&cum_wait, waited, __ATOMIC_RELAXED);
     wait_account(waited);
@@ -383,10 +421,16 @@ uint64_t vk_cum_wait_ns(void) { return __atomic_load_n(&cum_wait, __ATOMIC_RELAX
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
-        wait_why = "ring slot";
-        uint64_t tw = prof ? SDL_GetTicksNS() : 0;
-        vk_wait_seq(s->seq);
-        if (prof) prof_slot_wait += SDL_GetTicksNS() - tw;
+        // Only command/descriptor resources are retired here. A completed timeline
+        // value already proves they are no longer in use. On NVIDIA/Windows even
+        // waiting for an old completed value can block on newer queue work.
+        // Keep real game/readback fence waits in vk_wait_seq unchanged.
+        if (s->seq && s->seq > vk_completed_seq()) {
+            wait_why = "ring slot";
+            uint64_t tw = prof ? SDL_GetTicksNS() : 0;
+            vk_wait_seq(s->seq);
+            if (prof) prof_slot_wait += SDL_GetTicksNS() - tw;
+        }
         cq_resolve_done(s->seq);
         if (s->ts) {  // GPU time of that submission
             uint64_t t[3];
@@ -643,6 +687,8 @@ void renderer_submit(void) { vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_
 static void overlap_clear(void) {  // (a full wait was made: everything queued so far is done)
     pthread_mutex_lock(&seq_lock);
     deferred_seq = 0;
+    atomic_store_explicit(&overlap_timing_seq, 0, memory_order_release);
+    atomic_store_explicit(&overlap_after_present, false, memory_order_release);
     pthread_mutex_unlock(&seq_lock);
 }
 
@@ -694,6 +740,16 @@ static uint64_t overlap_defer(uint64_t seq, uint64_t done, uint64_t *deferred) {
     return seq;
 }
 
+static uint64_t overlap_defer_group(uint64_t seq, uint64_t done, uint64_t *deferred, uint64_t frame_begin) {
+    // Only a verified timestamp tail may extend an already deferred frame.
+    // A repeat of the very same fence must retain its real wait semantics.
+    if (frame_begin && seq > done && seq > *deferred && *deferred >= frame_begin) {
+        *deferred = seq;
+        return 0;
+    }
+    return overlap_defer(seq, done, deferred);
+}
+
 uint64_t renderer_fence_seq(void) {
     pthread_mutex_lock(&seq_lock);
     Sub *s = &subs[cur_sub];
@@ -717,8 +773,22 @@ void renderer_wait_seq(uint64_t seq) {
     if (overlap_on()) {  // (see deferred_seq) wait for the fence deferred last time, defer this one
         uint64_t done = vk_completed_seq();  // (the timeline's value: a submission the recorder hasn't made yet isn't done)
         pthread_mutex_lock(&seq_lock);
-        uint64_t w = overlap_defer(seq, done, &deferred_seq);
+        uint64_t timing = atomic_load_explicit(&overlap_timing_seq, memory_order_acquire);
+        uint64_t begin = timing == seq ? atomic_load_explicit(&overlap_timing_begin, memory_order_relaxed) : 0;
+        uint64_t previous = deferred_seq;
+        uint64_t w = overlap_defer_group(seq, done, &deferred_seq, begin);
         pthread_mutex_unlock(&seq_lock);
+        static long trace_at = -1;
+        if (trace_at < 0) {
+            const char *e = getenv("LARECOMP_RQ_TRACE");
+            trace_at = e ? atol(e) : 0;
+        }
+        extern uint64_t renderer_present_count(void);
+        uint64_t f = trace_at ? renderer_present_count() : 0;
+        if (trace_at && f >= (uint64_t)trace_at && f < (uint64_t)trace_at + 4)
+            LOG("[frame-fence] frame %llu requested %llu done %llu previous %llu timing %llu begin %llu wait %llu\n",
+                (unsigned long long)f, (unsigned long long)seq, (unsigned long long)done, (unsigned long long)previous,
+                (unsigned long long)timing, (unsigned long long)begin, (unsigned long long)w);
         if (!w) {
             __atomic_fetch_add(&stat_deferred, 1, __ATOMIC_RELAXED);  // (the game thread; stats read on the render thread)
             wait_why = NULL;
@@ -1032,7 +1102,7 @@ typedef struct {
 
 typedef struct { uint64_t addr, size; } Range;
 
-static struct {
+typedef struct {
     RtState rt;
     bool rt_dirty;
     NvnProgram *program;
@@ -1055,7 +1125,20 @@ static struct {
     bool prim_restart;
     uint32_t restart_index;
     uint64_t copy_row_stride, copy_image_stride;
-} st;
+} ExecState;
+static ExecState st;
+
+// Freeze the verified deferred draw's inputs until the forward effects have been drawn.
+// The additive replay uses their current-frame GPU moments before bloom and tone mapping.
+static struct {
+    ExecState state;
+    CmdRec draw;
+    void *uniforms[2][18], *vertices[16];
+    size_t uniform_sizes[2][18], vertex_sizes[16];
+    uint64_t frame;
+    bool ready, replaying;
+    VkImageView reactive_view;
+} local_replay;
 
 uint32_t nvn_window_origin(void);
 uint32_t nvn_depth_mode(void);
@@ -1398,6 +1481,10 @@ static void st_defaults(void) {
 static VkPipeline pipe_resolve(void *obj, bool wait);
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
+    atomic_store(&overlap_work_seq, 0);
+    atomic_store(&overlap_timing_seq, 0);
+    atomic_store(&overlap_timing_begin, 0);
+    atomic_store(&overlap_after_present, false);
     if (prof) prof_up_ns = 0;
     // the GPU timer (LARECOMP_VK_GPU_TIMER=0: off - dynamic resolution then goes by the frame times)
     const char *gt = getenv("LARECOMP_VK_GPU_TIMER");
@@ -1441,6 +1528,9 @@ void vk_exec_init(void) {
         VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp};
         vkGetPhysicalDeviceProperties2(g_vk.phys, &p2);
         bool frag = (sgp.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) && (sgp.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+        maxwell_glsl_emitter_reduce = (sgp.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+            (sgp.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+            (sgp.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
         const char *qe = getenv("LARECOMP_VK_QUAD_DERIV");
         maxwell_glsl_quad_deriv = qe ? atoi(qe) != 0 : !frag;
         LOG("[vk] fragment quad shuffles %s (%s; subgroup stages %#x, operations %#x)\n",
@@ -1719,6 +1809,13 @@ static void begin_pass(void) {
         }
     }
     pass_w = minw; pass_h = minh;
+    if (local_replay.replaying && local_replay.reactive_view && pass_ncolor == 1) {
+        ca[1] = (VkRenderingAttachmentInfo){.sType=VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView=local_replay.reactive_view, .imageLayout=VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp=VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp=VK_ATTACHMENT_STORE_OP_STORE};
+        pass_color[1] = VK_FORMAT_R16_SFLOAT;
+        pass_ncolor = 2;
+    }
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = pass_ncolor, .pColorAttachments = pass_ncolor ? ca : NULL,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
@@ -1971,6 +2068,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 
 // ================================================================== programs
 #define MAX_BIND 96
+static VkDescriptorSetLayout rt_soft_receiver_layout;
 typedef struct {
     ShaderInfo *vi, *fi, *gi;   // (gi: the geometry stage, or NULL)
     uint64_t code[3], cmax[3];  // translation inputs (copied: translated on the translator thread); [2]: geometry, or 0
@@ -1980,8 +2078,7 @@ typedef struct {
     VkShaderModule fs_late;  // (lazy chunks) fs without early fragment tests, for alpha to coverage pipelines; or NULL
     VkBindingInfo binds[MAX_BIND];
     int nbinds;
-    VkDescriptorSetLayout set_layout[4];  // [2] (compute: [1]): the heap chunk set (gmem_chunk_layout; with a geometry
-                                          // stage and no heap: empty); [3]: the geometry stage's
+    VkDescriptorSetLayout set_layout[4];  // [2]: heap; [3]: geometry or soft shadow TLAS
     VkPipelineLayout layout;
     uint64_t spv_key[3];  // a stage whose translation came from the cache (tr_translate, its msl NULL): its SPIR-V's
                           // cache key; [0] vertex, [1] fragment, [2] geometry
@@ -2044,6 +2141,13 @@ static VkPipelineLayout make_layout(Prog *p, int nsets, VkShaderStageFlags s0, V
     if (p->gi) {  // (set 3, after the chunk set or an empty one)
         if (!gm) p->set_layout[nsets++] = vk_set_layout(p->binds, p->nbinds, 2, 0);
         p->set_layout[nsets++] = vk_set_layout(p->binds, p->nbinds, 3, VK_SHADER_STAGE_GEOMETRY_BIT);
+    }
+    if (p->fkey.soft_shadow_receiver) {
+        while (nsets < KIRBY_SOFT_SHADOW_SET) {
+            p->set_layout[nsets] = vk_set_layout(p->binds, p->nbinds, nsets, 0);
+            ++nsets;
+        }
+        p->set_layout[nsets++] = rt_soft_receiver_layout;
     }
     // (lazy chunks, vertex / fragment: the storage buffers' chunks as push constants, shader.h GMEM_DIRECT_MAX)
     VkPushConstantRange gd = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16 * GMEM_DIRECT_MAX};
@@ -2264,13 +2368,17 @@ static uint64_t tr_in_hash(const uint8_t *code, size_t max, int stage, const Sha
     if (maxwell_const_data) h = hash_words(h, maxwell_const_data, maxwell_const_size);
     h = hash_words(h, k->attr_kind, sizeof k->attr_kind);
     h = hash_words(h, k->rt_kind, sizeof k->rt_kind);
-    uint64_t kw[5] = {(uint64_t)k->depth_minus_one | (uint64_t)k->flip_y << 1 | (uint64_t)k->flip_x << 2 | (uint64_t)k->glsl << 8,
+    uint64_t kw[5] = {(uint64_t)k->depth_minus_one | (uint64_t)k->flip_y << 1 | (uint64_t)k->flip_x << 2 |
+                          (uint64_t)k->capture_clip_position << 3 | (uint64_t)k->glsl << 8 |
+                          (uint64_t)k->soft_shadow_receiver << 16 | (uint64_t)k->rt_lighting_flags << 24 |
+                          (uint64_t)k->rt_capture_emission << 32 | (uint64_t)k->rt_emitter_center << 40,
                       k->vs_out_mask, k->tex_uint, k->tex_sint, maxwell_const_size};
     h = hash_words(h, kw, sizeof kw);
-    uint64_t g[6] = {maxwell_gmem_base, maxwell_gmem_size, maxwell_gmem_chunk_shift, maxwell_push_base, maxwell_push_cap,
+    uint64_t g[7] = {maxwell_gmem_base, maxwell_gmem_size, maxwell_gmem_chunk_shift, maxwell_push_base, maxwell_push_cap,
                      (uint64_t)maxwell_gmem_lazy | (uint64_t)maxwell_gmem_fs_miss << 1 | (uint64_t)maxwell_glsl_stack_vars << 2 |
                          (uint64_t)maxwell_glsl_structured << 3 | (uint64_t)maxwell_glsl_push << 4 | (uint64_t)maxwell_glsl_fast_minmax << 5 |
-                         (uint64_t)maxwell_glsl_quad_deriv << 6 | (uint64_t)maxwell_glsl_tint_branch << 7 | (uint64_t)maxwell_gmem_mirror << 8};
+                         (uint64_t)maxwell_glsl_quad_deriv << 6 | (uint64_t)maxwell_glsl_tint_branch << 7 | (uint64_t)maxwell_gmem_mirror << 8,
+                     maxwell_glsl_flow_mode(k, stage)};
     h = hash_words(h, g, sizeof g);
     return h ? h : 1;
 }
@@ -2374,10 +2482,11 @@ static PrepEnt *prep_progs, *prep_pipes, *prep_cs;  // program / pipeline / comp
 static size_t prep_progs_cap, prep_pipes_cap, prep_cs_cap, prep_progs_n, prep_pipes_n, prep_cs_n;
 static _Atomic int prep_pending;
 
+static size_t prep_slot(uint64_t key, size_t capacity) { return (key ^ (key >> 31)) & (capacity - 1); }
 static void *prep_get(PrepEnt *t, size_t cap, uint64_t key) {
     if (!cap) return NULL;
     if (!key) key = 1;
-    for (size_t j = key & (cap - 1); t[j].key; j = (j + 1) & (cap - 1))
+    for (size_t j = prep_slot(key,cap); t[j].key; j = (j + 1) & (cap - 1))
         if (t[j].key == key) return t[j].obj;
     return NULL;
 }
@@ -2386,16 +2495,17 @@ static void prep_put(PrepEnt **t, size_t *cap, size_t *n, uint64_t key, void *ob
     if (*n * 2 >= *cap) {
         size_t nc = *cap ? *cap * 2 : 1024;
         PrepEnt *nt = calloc(nc, sizeof *nt);
+        if (!nt) FATAL("[vk] cannot grow the shader/pipeline index to %zu entries\n",nc);
         for (size_t i = 0; i < *cap; i++)
             if ((*t)[i].key) {
-                size_t j = (*t)[i].key & (nc - 1);
+                size_t j = prep_slot((*t)[i].key,nc);
                 while (nt[j].key) j = (j + 1) & (nc - 1);
                 nt[j] = (*t)[i];
             }
         free(*t);
         *t = nt, *cap = nc;
     }
-    size_t j = key & (*cap - 1);
+    size_t j = prep_slot(key,*cap);
     while ((*t)[j].key && (*t)[j].key != key) j = (j + 1) & (*cap - 1);
     if (!(*t)[j].key) (*n)++;
     (*t)[j] = (PrepEnt){key, obj};
@@ -2418,6 +2528,11 @@ static void rt_kinds_written(ShaderKey *fkey, const uint8_t *fs_code) {
     for (int rt = 0; rt < 8; rt++) if (!((omap >> (rt * 4)) & 0xF)) fkey->rt_kind[rt] = 0;
 }
 
+static unsigned rt_variant_key(const ShaderKey *key) {
+    return key->soft_shadow_receiver | ((unsigned)key->rt_lighting_flags << 8) | ((unsigned)key->rt_capture_emission << 16) |
+           ((unsigned)key->rt_emitter_center << 17);
+}
+
 static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey, const ShaderKey *fkey) {
     uint64_t h = 0xcbf29ce484222325ull;
     const uint64_t c[2] = {vh, fh};
@@ -2427,11 +2542,15 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     for (size_t i = 0; i < sizeof *vkey; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 2; i++) { h ^= i ? fkey->tex_sint : fkey->tex_uint; h *= 0x100000001B3ull; }
+    if (rt_variant_key(fkey)) h = (h ^ rt_variant_key(fkey)) * UINT64_C(0x100000001B3);
     return h;
 }
 
-#define PROG_TAB 4096
-static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
+// Address aliases accumulate as models/scenes load. A fixed, full open-addressed
+// table probed forever on a missing key, freezing rendering while audio continued.
+// Reuse the growing index; the independently allocated Prog/Pipe objects stay put.
+static PrepEnt *prog_tab;
+static size_t prog_tab_cap, prog_tab_n;
 
 static void prog_fp_check(Prog *p, NvnProgram *np) {  // (the lookups below are by code address: shader_prep.h)
     shader_fp_check(&p->fp[0], &np->stages[0], "vs");
@@ -2453,11 +2572,11 @@ static bool key_memo_on(void) {
 
 static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey);
 static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
-    static struct { uint64_t code[3]; ShaderKey vkey; uint8_t rt[8]; uint64_t tex_int[2]; uint32_t gen; Prog *prog; } m;
+    static struct { uint64_t code[3]; ShaderKey vkey; uint8_t rt[8]; uint32_t rt_variant; uint64_t tex_int[2]; uint32_t gen; Prog *prog; } m;
     bool on = key_memo_on();
     if (on && m.prog && m.gen == key_gen && (np->stage_mask & 3) == 3 && m.code[0] == np->stages[0].code_addr &&
         m.code[1] == np->stages[1].code_addr && m.code[2] == np->stages[2].code_addr && !memcmp(&m.vkey, vkey, sizeof *vkey) && !memcmp(m.rt, fkey->rt_kind, 8) &&
-        m.tex_int[0] == fkey->tex_uint && m.tex_int[1] == fkey->tex_sint) {
+        m.tex_int[0] == fkey->tex_uint && m.tex_int[1] == fkey->tex_sint && m.rt_variant == rt_variant_key(fkey)) {
         prof_prog_memo++;
         prog_fp_check(m.prog, np);  // (as a table hit)
         return m.prog;
@@ -2466,7 +2585,7 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     if (on && p) {
         m.code[0] = np->stages[0].code_addr; m.code[1] = np->stages[1].code_addr; m.code[2] = np->stages[2].code_addr;
         m.vkey = *vkey; memcpy(m.rt, fkey->rt_kind, 8); m.tex_int[0] = fkey->tex_uint; m.tex_int[1] = fkey->tex_sint;
-        m.gen = key_gen; m.prog = p;
+        m.gen = key_gen; m.prog = p; m.rt_variant = rt_variant_key(fkey);
     }
     return p;
 }
@@ -2486,12 +2605,12 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     for (size_t i = 0; i < sizeof *vkey; i++) { h ^= vb[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 2; i++) { h ^= i ? fkey->tex_sint : fkey->tex_uint; h *= 0x100000001B3ull; }
+    if (rt_variant_key(fkey)) h = (h ^ rt_variant_key(fkey)) * UINT64_C(0x100000001B3);
     if (!h) h = 1;
-    uint32_t slot = (uint32_t)(h ^ (h >> 31)) & (PROG_TAB - 1);
-    while (prog_tab[slot].key && prog_tab[slot].key != h) slot = (slot + 1) & (PROG_TAB - 1);
-    if (prog_tab[slot].key) {
-        prog_fp_check(prog_tab[slot].prog, np);
-        return prog_tab[slot].prog;
+    Prog *cached = prep_get(prog_tab,prog_tab_cap,h);
+    if (cached) {
+        prog_fp_check(cached, np);
+        return cached;
     }
     // Prepared before the game, or met before at another address: found by content (the same code and keys; vertex +
     // fragment only). The game loads the same shaders at several addresses (each model's archive has its own copy):
@@ -2502,8 +2621,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         ck = vh && fh ? prog_content_key(vh, fh, vkey, fkey) : 0;
         Prog *pp = ck && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
         if (pp) {
-            prog_tab[slot].key = h;
-            prog_tab[slot].prog = pp;
+            prep_put(&prog_tab,&prog_tab_cap,&prog_tab_n,h,pp);
             prog_fp_check(pp, np);
             return pp;
         }
@@ -2511,8 +2629,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     }
     Prog *p = calloc(1, sizeof *p);
     prog_fp_check(p, np);  // (takes the fingerprint)
-    prog_tab[slot].key = h;
-    prog_tab[slot].prog = p;
+    prep_put(&prog_tab,&prog_tab_cap,&prog_tab_n,h,p);
     if (ck) PREP_PUT_NEW(prep_progs, ck, p);
     for (int i = 0; i < (gs ? 3 : 2); i++) {
         p->code[i] = np->stages[i].code_addr;
@@ -2526,7 +2643,10 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         p->gkey = *vkey;
         p->vkey.flip_x = p->vkey.flip_y = p->vkey.depth_minus_one = false;
     }
-    run_translate(translate_program, p);
+    // A first-use light must not miss its originating frame while an optional variant warms up.
+    if (fkey->rt_capture_emission || (fkey->rt_lighting_flags & KIRBY_RT_LOCAL_ONLY)) {
+        if (translate_program_now(p)) compile_program(p);
+    } else run_translate(translate_program, p);
     return p;
 }
 
@@ -2739,8 +2859,8 @@ struct PipeMemo {
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
-#define PIPE_TAB 8192
-static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
+static PrepEnt *pipe_tab;
+static size_t pipe_tab_cap, pipe_tab_n;
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
@@ -2819,7 +2939,9 @@ static void pipe_key_fill(PipeKey *k, Prog *pr, const PipeIn *in, const VkFormat
         k->used_streams = l->used_streams;
     }
     for (uint32_t i = 0; i < k->ncolor && i < 8; i++) {
-        if (!in->rt_fmt[i] || k->color[i] == VK_FORMAT_UNDEFINED) continue;
+        // The reconstruction mask is a renderer attachment, not an NVN target.
+        bool light_reactivity = i == 1 && (pr->fkey.rt_lighting_flags & KIRBY_RT_LOCAL_ONLY) && k->color[i] == VK_FORMAT_R16_SFLOAT;
+        if ((!in->rt_fmt[i] && !light_reactivity) || k->color[i] == VK_FORMAT_UNDEFINED) continue;
         // Targets the fragment shader doesn't output keep their contents on Metal, but are undefined in Vulkan
         // (NVIDIA writes black): mask them. Foliage depth pre-passes left black silhouettes (user 2026-10-08).
         k->write_mask[i] = ((pr->fi->out_mask >> (i * 4)) & 0xF) ? (in->channel_mask >> (i * 4)) & 0xF : 0;
@@ -3182,12 +3304,1339 @@ typedef struct { NvnTexture *key; TexBackend copy; } Snap;
 static Snap snaps[16];
 static int nsnaps;
 
-static NvnTexture *shader_texture_object(int stage, ShaderTexture *st_) {
-    int slot = ((int)st_->handle_offset - 0x20) / 8;
-    uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
+static uint64_t shader_texture_handle(int stage, const ShaderTexture *texture) {
+    int slot = ((int)texture->handle_offset - 0x20) / 8;
+    return (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
+}
+
+static NvnTexEntry *texture_entry_from_handle(uint64_t h) {
     uint32_t tic = h & 0xFFFFF;
     if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count) return NULL;
-    return ((NvnTexEntry *)st.tpool->entries)[tic].tex;
+    return &((NvnTexEntry *)st.tpool->entries)[tic];
+}
+
+static NvnTexture *shader_texture_object(int stage, const ShaderTexture *texture) {
+    const NvnTexEntry *entry = texture_entry_from_handle(shader_texture_handle(stage, texture));
+    return entry ? entry->tex : NULL;
+}
+
+static bool ct_on(void);
+// (the frame the render thread executes: ray-traced shadows' and DLSS's per-frame state. renderer_present_count is the
+// game thread's, which moves on while a frame's lists still run here)
+extern uint64_t renderer_exec_frame(void);
+
+// Kirby 1.0.0: the raw 900x900 D16 map feeds a dedicated D16-to-R16 filtering draw. Opaque casters are captured
+// after the game's vertex shader (transform feedback of the clip position) and traced along the light's depth axis
+// right before that filter reads the map. Each draw keeps its cull mode (one BLAS per vk_rt_caster_group) and its
+// raster depth bias (VkRtShadowCaster), so a hit lands where the rasterizer put the same surface. The raster map is
+// loaded and only nearer hits replace it: alpha-tested casters (leaves, grass - their outline is in a texture) and
+// draws that are not captured keep their rasterized depth. The map may be at another size than the game's
+// (Shadows 0.5x to 4x): the casters are in NDC and the pass covers the whole image.
+enum { KIRBY_SHADOW_SIZE = 900, RT_SHADOW_SLOTS = 3, RT_SHADOW_CASTERS = 4096,
+       RT_SHADOW_VERTICES = 1u << 20, RT_SHADOW_MAX_VERTICES = 1u << 22 };
+static const uint64_t kirby_shadow_filter = UINT64_C(0x71192cf94b4e65c6);
+// Why a draw into the shadow map was not traced (counted per frame, in the F8 log)
+enum { RT_SKIP_ALPHA = 1, RT_SKIP_TOPOLOGY, RT_SKIP_STATE, RT_SKIP_VARYINGS, RT_SKIP_CULLED, RT_SKIP_BUILDING,
+       RT_SKIP_BUSY, RT_SKIP_FULL, RT_SKIP_REASONS };
+static const char *const rt_skip_names[RT_SKIP_REASONS] = {
+    "", "alpha-test", "topology", "state", "no-free-varying", "culled", "shader-building", "busy", "capture-full"};
+
+typedef struct {
+    VkRtCasterGroup group;
+    uint32_t vertex_count;
+    VkRtShadowCaster caster;  // (first_vertex: where its positions start in the capture)
+} KirbyCaster;
+
+typedef struct {
+    VkRtCapture capture;
+    VkRtAcceleration blas[VK_RT_CASTER_GROUPS], tlas;
+    VkRtBuffer instance;  // the TLAS's instances, one per cull group (host-written, persistently mapped)
+    VkAccelerationStructureInstanceKHR *instance_data;
+    VkRtBuffer table;  // VkRtShadowCaster per captured draw, grouped (host-written, persistently mapped)
+    VkRtShadowCaster *table_data;
+    KirbyCaster casters[RT_SHADOW_CASTERS];
+    uint32_t ncasters;
+    bool built;  // (recorder thread, rt_build_call) its acceleration structures were built this time
+    bool traced; // (recorder thread, rt_trace_call) the descriptor is initialized and usable by receivers
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    uint64_t seq;
+} KirbyShadowSlot;
+
+typedef struct {
+    VkRtBuffer buffer;
+    VkRtBuffer lights;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    KirbyLocalLight *resolved_mapped;
+    uint64_t frame, seq, publish_seq, resolved_frame;
+    uint64_t family[KIRBY_RT_EMITTERS];
+    unsigned count;
+    float clip_to_world[16];
+} KirbyEmitterSlot;
+
+typedef struct {
+    float viewport[4], options[4];
+    float clip_to_world[16], jitter[4];
+} KirbyEmitterParams;
+
+enum { KIRBY_EMITTER_SLOTS = 4 };
+_Static_assert(sizeof(KirbyEmitterParams) == 112, "Local-light uniforms match GLSL std140 offsets");
+_Static_assert(sizeof(KirbyLocalLight) == 48, "Local lights match the GLSL storage layout");
+_Static_assert(sizeof(KirbyEmitterMoments) == KIRBY_RT_EMITTER_MOMENTS * sizeof(uint64_t), "Emitter capture counters are packed");
+
+static struct {
+    VkRtCaptureDevice capture;
+    VkRtAccelerationDevice acceleration;
+    VkRtShadowMapPass pass;
+    KirbyShadowSlot slots[RT_SHADOW_SLOTS];
+    KirbyShadowSlot *active;
+    KirbyShadowSlot *soft_slot;
+    uint64_t soft_frame, shadow_textures[8];  // raw depth and filtered views derived from it in this frame
+    unsigned nshadow_textures;
+    bool soft_sync;
+    unsigned logged_effects;
+    uint64_t frame, texture_id;
+    bool initialized;
+    unsigned resolved;
+    uint32_t want_vertices;  // the capture's size: doubled after a frame filled it (up to RT_SHADOW_MAX_VERTICES)
+    uint64_t stats_frame;
+    unsigned traced[VK_RT_CASTER_GROUPS], skipped[RT_SKIP_REASONS];
+    KirbyEmitterSlot emitters[KIRBY_EMITTER_SLOTS], *emitter_write;
+    VkRtLightResolve light_resolve;
+    bool light_resolve_tried;
+    uint64_t fire_frame_ns;
+    uint64_t emitter_frame, emitter_color, emitter_depth;
+    bool emitter_logged;
+    bool emitter_jittered;
+} kirby_rt;
+
+static void rt_shadow_count(int reason, VkRtCasterGroup group) {
+    uint64_t frame = renderer_exec_frame();
+    if (kirby_rt.stats_frame != frame) {
+        kirby_rt.stats_frame = frame;
+        memset(kirby_rt.traced, 0, sizeof kirby_rt.traced);
+        memset(kirby_rt.skipped, 0, sizeof kirby_rt.skipped);
+    }
+    if (reason > 0 && reason < RT_SKIP_REASONS) kirby_rt.skipped[reason]++;
+    else if (reason == 0 && group < VK_RT_CASTER_GROUPS) kirby_rt.traced[group]++;
+}
+
+// The slot's structures go, their memory stays for its next build (allocating it every frame - several MB of storage
+// and scratch per BLAS - held up the recorder thread: the GPU idled 5 ms a frame at the next submission).
+static void rt_shadow_release_build(KirbyShadowSlot *slot) {
+    vk_rt_release_acceleration(&kirby_rt.acceleration, &slot->tlas);
+    for (unsigned g = 0; g < VK_RT_CASTER_GROUPS; ++g) vk_rt_release_acceleration(&kirby_rt.acceleration, &slot->blas[g]);
+}
+
+static void rt_shadow_reset(void) {
+    if (!kirby_rt.initialized) return;
+    for (unsigned i = 0; i < RT_SHADOW_SLOTS; ++i) {
+        KirbyShadowSlot *slot = &kirby_rt.slots[i];
+        vk_rt_destroy_acceleration(&kirby_rt.acceleration, &slot->tlas);
+        for (unsigned g = 0; g < VK_RT_CASTER_GROUPS; ++g) vk_rt_destroy_acceleration(&kirby_rt.acceleration, &slot->blas[g]);
+        vk_rt_destroy_buffer(&kirby_rt.acceleration, &slot->instance);
+        vk_rt_capture_destroy(&kirby_rt.capture, &slot->capture);
+        vk_rt_destroy_buffer(&kirby_rt.acceleration, &slot->table);
+        if (slot->pool) vkDestroyDescriptorPool(g_vk.dev, slot->pool, NULL);
+    }
+    for (unsigned i = 0; i < KIRBY_EMITTER_SLOTS; ++i) {
+        vk_rt_destroy_buffer(&kirby_rt.acceleration, &kirby_rt.emitters[i].buffer);
+        vk_rt_destroy_buffer(&kirby_rt.acceleration, &kirby_rt.emitters[i].lights);
+        if (kirby_rt.emitters[i].pool) vkDestroyDescriptorPool(g_vk.dev, kirby_rt.emitters[i].pool, NULL);
+    }
+    vk_rt_light_resolve_destroy(g_vk.dev, &kirby_rt.light_resolve);
+    for (unsigned s = 0; s < 2; ++s) for (unsigned i = 0; i < 18; ++i) free(local_replay.uniforms[s][i]);
+    for (unsigned i = 0; i < 16; ++i) free(local_replay.vertices[i]);
+    memset(&local_replay, 0, sizeof local_replay);
+    vk_rt_shadow_map_destroy(g_vk.dev, &kirby_rt.pass);
+    rt_soft_receiver_layout = VK_NULL_HANDLE;
+    memset(&kirby_rt, 0, sizeof kirby_rt);
+}
+
+static bool rt_shadow_ready(void) {
+    if (!kirby_rt.initialized) {
+        kirby_rt.initialized = true;
+        char diagnostics[512] = "";
+        bool supported = vk_rt_capture_init(&kirby_rt.capture, g_vk.phys, g_vk.dev, g_vk.vma)
+                      && vk_rt_acceleration_init(&kirby_rt.acceleration, g_vk.phys, g_vk.dev, g_vk.vma);
+        kirby_rt.capture.as_input = true;
+        VkResult result = supported ? vk_rt_shadow_map_create(g_vk.dev, VK_NULL_HANDLE, VK_FORMAT_D16_UNORM,
+                                                               &kirby_rt.pass, diagnostics, sizeof diagnostics)
+                                    : VK_ERROR_FEATURE_NOT_PRESENT;
+        if (result != VK_SUCCESS) LOG("[rt-shadows] Setup failed (%d %s); using raster shadows\n", result, diagnostics);
+        else rt_soft_receiver_layout = kirby_rt.pass.descriptors;
+    }
+    return kirby_rt.pass.pipeline != VK_NULL_HANDLE;
+}
+
+static bool rt_shadow_target(const NvnTexture *tex) {
+    return tex && tex->format == 0x32 && tex->samples <= 1 && tex->depth == 1
+        && tex->width == KIRBY_SHADOW_SIZE && tex->height == KIRBY_SHADOW_SIZE;
+}
+
+// -1: not a depth draw into the shadow map; 0: traced; else the RT_SKIP_ reason it keeps only its raster depth
+static int rt_shadow_caster(const CmdRec *draw, bool indexed, const Prog *program) {
+    if (!g_vk.rt_shadows || g_interp_replaying || st.rt.ncolor || !st.ds[0] || !st.ds[1] || !rt_shadow_target(st.rt.depth))
+        return -1;
+    if (program->vs_only || program->gi) return RT_SKIP_STATE;
+    if (program->fi->uses_discard) return RT_SKIP_ALPHA;
+    // triangle lists, indexed or not (primitive restart would cut an indexed list short of its count)
+    if (draw->x[0] != 4 || draw->x[2] == 0 || draw->x[2] % 3 || (indexed && st.prim_restart)) return RT_SKIP_TOPOLOGY;
+    VkCompareOp depth_op = compare_fn(st.ds[2]);  // (the nearest hit stands for LESS / LESS_OR_EQUAL only)
+    if (st.poly[2] == 1 || program->fi->writes_depth
+        || (depth_op != VK_COMPARE_OP_LESS && depth_op != VK_COMPARE_OP_LESS_OR_EQUAL)) return RT_SKIP_STATE;
+    const NvnTextureView *view = st.rt.has_dview ? &st.rt.dview : NULL;
+    if (view && (((view->setmask & 1) && view->base_level) || ((view->setmask & 2) && view->min_layer)
+                 || ((view->setmask & 4) && view->format != 0x32))) return RT_SKIP_STATE;
+    const float *vp = st.viewport[0];
+    const int32_t *scissor = st.scissor[0];
+    if (!(vp[0] == 0 && vp[1] == 0 && vp[2] == KIRBY_SHADOW_SIZE && vp[3] == KIRBY_SHADOW_SIZE
+          && scissor[0] == 0 && scissor[1] == 0 && scissor[2] >= KIRBY_SHADOW_SIZE && scissor[3] >= KIRBY_SHADOW_SIZE
+          && st.depth_range[0][0] == 0 && st.depth_range[0][1] == 1)) return RT_SKIP_STATE;
+    // the capture takes the first output varying the vertex shader leaves free (and the fragment shader doesn't read)
+    if ((program->vi->out_mask & 0xFFFFu) == 0xFFFFu) return RT_SKIP_VARYINGS;
+    uint32_t first_unused = ~program->vi->out_mask & (program->vi->out_mask + 1);
+    if (program->fi->attr_mask & first_unused) return RT_SKIP_VARYINGS;
+    return 0;
+}
+
+// A draw's place in the capture. bias: its raster depth bias (slope, constant, clamp), NULL with depth bias off.
+static bool rt_shadow_reserve(KirbyShadowSlot *slot, VkRtCasterGroup group, uint32_t vertices, uint32_t instances,
+                              const float *bias, VkDeviceSize *offset, VkDeviceSize *size) {
+    uint32_t first = slot->capture.vertices;
+    if (slot->ncasters >= RT_SHADOW_CASTERS) return false;
+    if (!vk_rt_capture_reserve(&slot->capture, vertices, instances, offset, size)) {
+        uint32_t capacity = slot->capture.capacity;
+        if (capacity < RT_SHADOW_MAX_VERTICES && kirby_rt.want_vertices <= capacity) {
+            kirby_rt.want_vertices = capacity * 2;  // (a slot is resized when it is next free)
+            LOG("[rt-shadows] The capture filled %u vertices; growing it to %u\n", capacity, kirby_rt.want_vertices);
+        }
+        return false;
+    }
+    slot->casters[slot->ncasters++] = (KirbyCaster){
+        .group = group, .vertex_count = slot->capture.vertices - first,
+        .caster = {.first_vertex = first, .slope = bias ? bias[0] : 0,
+                   .constant = bias ? bias[1] * VK_RT_DEPTH_BIAS_STEP_D16 : 0, .clamp = bias ? bias[2] : 0},
+    };
+    return true;
+}
+
+// The commands of ray-traced shadows have no packets of their own: they go through rec_CmdCall, so they are made on
+// the recorder thread in order with the game's draws. What they read of a slot stays put until its submission is done.
+typedef struct { VkBuffer buffer; } RtClearCall;
+static void rt_clear_call(VkCommandBuffer cb, const void *data) {
+    VkRtCapture capture = {.buffer = ((const RtClearCall *)data)->buffer};
+    vk_rt_capture_clear(cb, &capture);
+}
+
+// (also DLSS's object motion: dev is the capture device whose functions record it)
+typedef struct { const VkRtCaptureDevice *dev; VkBuffer buffer; VkDeviceSize offset, size; bool begin; } RtFeedbackCall;
+static void rt_feedback_call(VkCommandBuffer cb, const void *data) {
+    const RtFeedbackCall *c = data;
+    if (c->begin) {
+        c->dev->bind(cb, 0, 1, &c->buffer, &c->offset, &c->size);
+        c->dev->begin(cb, 0, 0, NULL, NULL);
+    } else {
+        c->dev->end(cb, 0, 0, NULL, NULL);
+    }
+}
+
+static KirbyShadowSlot *rt_shadow_for_caster(void) {
+    if (!rt_shadow_ready()) return NULL;
+    uint64_t frame = renderer_exec_frame(), id = st.rt.depth->debug_id;
+    if (kirby_rt.active && kirby_rt.frame == frame && kirby_rt.texture_id == id) return kirby_rt.active;
+    kirby_rt.active = NULL;
+    uint64_t completed = vk_completed_seq();
+    uint32_t want = kirby_rt.want_vertices ? kirby_rt.want_vertices : RT_SHADOW_VERTICES;
+    for (unsigned i = 0; i < RT_SHADOW_SLOTS; ++i) {
+        KirbyShadowSlot *slot = &kirby_rt.slots[i];
+        if (slot->seq > completed) continue;
+        rt_shadow_release_build(slot);
+        slot->ncasters = 0;
+        if (slot->capture.buffer && slot->capture.capacity < want) vk_rt_capture_destroy(&kirby_rt.capture, &slot->capture);
+        if (!slot->capture.buffer && vk_rt_capture_create(&kirby_rt.capture, want, &slot->capture) != VK_SUCCESS) {
+            kirby_rt.want_vertices = RT_SHADOW_VERTICES;  // (a bigger capture didn't fit: back to the first size)
+            if (vk_rt_capture_create(&kirby_rt.capture, RT_SHADOW_VERTICES, &slot->capture) != VK_SUCCESS) return NULL;
+        }
+        if (!slot->table.buffer && vk_rt_create_host_buffer(&kirby_rt.acceleration, RT_SHADOW_CASTERS * sizeof(VkRtShadowCaster),
+                                                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &slot->table,
+                                                            (void **)&slot->table_data) != VK_SUCCESS)
+            return NULL;
+        vk_end_pass();
+        VkCommandBuffer command = vk_cmd();
+        gp_mark(command, "rt-shadows: capture clear (%u vertices)", slot->capture.capacity);
+        slot->capture.vertices = 0;
+        RtClearCall clear = {slot->capture.buffer};
+        rec_CmdCall(command, rt_clear_call, &clear, sizeof clear);
+        slot->seq = vk_pending_seq();
+        kirby_rt.active = slot;
+        kirby_rt.frame = frame;
+        kirby_rt.texture_id = id;
+        return slot;
+    }
+    return NULL;
+}
+
+static VkDescriptorSet rt_shadow_set(KirbyShadowSlot *slot) {
+    if (!slot->pool) {
+        VkDescriptorPoolSize sizes[] = {{.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 1},
+                                        {.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2}};
+        VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1,
+            .poolSizeCount = 2, .pPoolSizes = sizes};
+        if (vkCreateDescriptorPool(g_vk.dev, &info, NULL, &slot->pool) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    if (!slot->set) {
+        VkDescriptorSetAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = slot->pool, .descriptorSetCount = 1, .pSetLayouts = &kirby_rt.pass.descriptors};
+        if (vkAllocateDescriptorSets(g_vk.dev, &alloc, &slot->set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    return slot->set;
+}
+
+// (recorder thread) a BLAS per cull group, then the TLAS. The table holds each group's casters together, in capture
+// order: a group's BLAS has a geometry per caster, and its instance's custom index is where the group starts (a hit:
+// table[custom index + geometry index]).
+typedef struct { KirbyShadowSlot *slot; } RtBuildCall;
+static void rt_build_call(VkCommandBuffer cb, const void *data) {
+    KirbyShadowSlot *slot = ((const RtBuildCall *)data)->slot;
+    static VkRtTriangles geometry[RT_SHADOW_CASTERS];
+    VkAccelerationStructureInstanceKHR instances[VK_RT_CASTER_GROUPS];
+    uint32_t ninstances = 0, ntable = 0;
+    VkResult result = VK_SUCCESS;
+    for (unsigned g = 0; g < VK_RT_CASTER_GROUPS && result == VK_SUCCESS; ++g) {
+        uint32_t base = ntable, n = 0;
+        for (uint32_t i = 0; i < slot->ncasters; ++i) {
+            const KirbyCaster *c = &slot->casters[i];
+            if (c->group != g) continue;
+            slot->table_data[ntable++] = c->caster;
+            geometry[n++] = (VkRtTriangles){
+                .vertices = slot->capture.address + (VkDeviceAddress)c->caster.first_vertex * VK_RT_CAPTURE_STRIDE,
+                .vertex_count = c->vertex_count, .vertex_stride = VK_RT_CAPTURE_STRIDE, .index_type = VK_INDEX_TYPE_NONE_KHR};
+        }
+        if (!n) continue;
+        result = vk_rt_build_blas_list(&kirby_rt.acceleration, cb, geometry, n, true, &slot->blas[g]);
+        if (result == VK_SUCCESS)
+            instances[ninstances++] = (VkAccelerationStructureInstanceKHR){
+                .transform.matrix = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}, .instanceCustomIndex = base, .mask = 0xff,
+                .flags = vk_rt_caster_instance_flags((VkRtCasterGroup)g), .accelerationStructureReference = slot->blas[g].address,
+            };
+    }
+    if (result == VK_SUCCESS) result = vmaFlushAllocation(g_vk.vma, slot->table.allocation, 0, VK_WHOLE_SIZE);
+    if (result == VK_SUCCESS && !slot->instance.buffer) {
+        result = vk_rt_create_host_buffer(&kirby_rt.acceleration, sizeof instances,
+                                          VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+                                          &slot->instance, (void **)&slot->instance_data);
+        if (result == VK_SUCCESS && slot->instance.address % 16) {  // (TLAS instances: 16-byte aligned)
+            vk_rt_destroy_buffer(&kirby_rt.acceleration, &slot->instance);
+            result = VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (result == VK_SUCCESS) {
+        memcpy(slot->instance_data, instances, ninstances * sizeof instances[0]);
+        result = vmaFlushAllocation(g_vk.vma, slot->instance.allocation, 0, VK_WHOLE_SIZE);
+    }
+    if (result == VK_SUCCESS)
+        result = vk_rt_build_tlas(&kirby_rt.acceleration, cb, slot->instance.address, ninstances, &slot->tlas);
+    slot->built = result == VK_SUCCESS;
+    static bool logged;
+    if (!slot->built && !logged) LOG("[rt-shadows] Acceleration structure build failed (%d); retaining raster depth\n", result);
+    logged |= !slot->built;
+}
+
+// (recorder thread) the trace into the shadow map, after rt_build_call
+typedef struct { KirbyShadowSlot *slot; VkDescriptorSet set; VkImageView view; VkRect2D bounds; } RtTraceCall;
+static void rt_trace_call(VkCommandBuffer cb, const void *data) {
+    const RtTraceCall *c = data;
+    c->slot->traced = false;
+    if (!c->slot->built) return;
+    VkDescriptorBufferInfo casters = {c->slot->table.buffer, 0, (VkDeviceSize)c->slot->ncasters * sizeof(VkRtShadowCaster)};
+    VkDescriptorBufferInfo positions = {c->slot->capture.buffer, 0, VK_WHOLE_SIZE};
+    // (2 depth steps on top of each caster's own bias: a hit on the surface the rasterizer drew keeps its depth)
+    VkResult result = vk_rt_shadow_map_record(g_vk.dev, cb, &kirby_rt.pass, c->set, c->slot->tlas.handle, casters,
+                                              positions, c->view, c->bounds, true, 2.0f / 65535.0f);
+    c->slot->traced = result == VK_SUCCESS;
+    static bool logged;
+    if (result != VK_SUCCESS && !logged) LOG("[rt-shadows] Shadow pass failed (%d); retaining raster depth\n", result);
+    logged |= result != VK_SUCCESS;
+}
+
+static uint8_t rt_receiver_effects(void) {
+    return KIRBY_RT_HARD_SHADOW | (g_settings.rt_soft_shadows ? KIRBY_RT_SOFT_SHADOW : 0)
+         | (g_settings.rt_indirect ? KIRBY_RT_INDIRECT : 0)
+         | (g_settings.rt_reflections ? KIRBY_RT_REFLECTIONS : 0);
+}
+
+static bool rt_shadow_texture_known(uint64_t id) {
+    for (unsigned i = 0; i < kirby_rt.nshadow_textures; ++i)
+        if (kirby_rt.shadow_textures[i] == id) return true;
+    return false;
+}
+
+static void rt_shadow_before_filter(const Prog *program) {
+    if (g_interp_replaying || g_cur_fs_hash != kirby_shadow_filter || !program->fi->ntex || st.rt.ncolor != 1) return;
+    const NvnTexture *dst = st.rt.color[0];
+    if (!dst || dst->format != 0x6 || dst->width != KIRBY_SHADOW_SIZE || dst->height != KIRBY_SHADOW_SIZE) return;
+    const ShaderTexture *sample = &program->fi->tex[0];
+    if (sample->shadow || sample->is_image || sample->type != TEXTYPE_2D) return;
+    const NvnTexEntry *entry = texture_entry_from_handle(shader_texture_handle(STAGE_FRAGMENT, sample));
+    NvnTexture *src = entry ? entry->tex : NULL;
+    uint64_t frame = renderer_exec_frame();
+    // Both Gaussian passes use the same shader. Retain each matching output because receivers can
+    // sample different stages of the same shadow map.
+    if (src && src->format == 0x6 && kirby_rt.soft_slot && kirby_rt.soft_frame == frame
+        && rt_shadow_texture_known(src->debug_id) && !rt_shadow_texture_known(dst->debug_id)
+        && kirby_rt.nshadow_textures < sizeof kirby_rt.shadow_textures / sizeof kirby_rt.shadow_textures[0])
+        kirby_rt.shadow_textures[kirby_rt.nshadow_textures++] = dst->debug_id;
+    KirbyShadowSlot *slot = kirby_rt.active;
+    if (!slot || kirby_rt.frame != frame || !slot->capture.vertices) return;
+    if (!rt_shadow_target(src) || src->debug_id != kirby_rt.texture_id || !src->backend) return;
+    if (entry->has_view && (((entry->view.setmask & 1) && (entry->view.base_level || entry->view.num_levels != 1))
+                         || ((entry->view.setmask & 2) && (entry->view.min_layer || entry->view.num_layers != 1))
+                         || ((entry->view.setmask & 4) && entry->view.format != 0x32))) return;
+    const TexBackend *texture = src->backend;  // (any size: Shadows 0.5x to 4x scale the game's 900x900)
+    if (texture->format != VK_FORMAT_D16_UNORM || !texture->width || texture->width != texture->height
+        || texture->samples != VK_SAMPLE_COUNT_1_BIT || texture->layers != 1) return;
+
+    kirby_rt.active = NULL;
+    if (!slot->ncasters) return;
+    VkDescriptorSet set = rt_shadow_set(slot);
+    VkImageView view = vk_image_view(src->backend, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D16_UNORM, 0, 1, 0, 1,
+                                      (VkComponentMapping){0}, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (!set || !view) return;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    slot->seq = vk_pending_seq();
+    gp_mark(cb, "rt-shadows: BLAS + TLAS builds (%u draws, %u vertices)", slot->ncasters, slot->capture.vertices);
+    RtBuildCall build = {slot};
+    rec_CmdCall(cb, rt_build_call, &build, sizeof build);
+    gp_mark(cb, "rt-shadows: trace %ux%u", texture->width, texture->height);
+    RtTraceCall trace = {slot, set, view, {{0, 0}, {texture->width, texture->height}}};
+    rec_CmdCall(cb, rt_trace_call, &trace, sizeof trace);
+    kirby_rt.soft_slot = slot;
+    kirby_rt.soft_frame = frame;
+    kirby_rt.shadow_textures[0] = src->debug_id;
+    kirby_rt.shadow_textures[1] = dst->debug_id;
+    kirby_rt.nshadow_textures = src->debug_id == dst->debug_id ? 1 : 2;
+    kirby_rt.soft_sync = false;
+    gp_mark(cb, "rt-shadows: merged");
+    ss_forget();
+    snap_reason = "ray-traced-shadow-depth";
+    snapshots_invalidate(src);
+    if (++kirby_rt.resolved == 1 || ct_on()) {
+        char skipped[256] = "";
+        size_t at = 0;
+        if (kirby_rt.stats_frame == kirby_rt.frame)
+            for (int r = 1; r < RT_SKIP_REASONS && at < sizeof skipped; r++)
+                if (kirby_rt.skipped[r])
+                    at += (size_t)snprintf(skipped + at, sizeof skipped - at, " %s %u", rt_skip_names[r], kirby_rt.skipped[r]);
+        LOG("[rt-shadows] Frame %llu: ray-traced depth merged into the %ux%u shadow map: %u two-sided + %u one-sided "
+            "draws (%u of %u vertex slots); raster only:%s\n", (unsigned long long)kirby_rt.frame, texture->width,
+            texture->height, kirby_rt.traced[VK_RT_CASTER_TWO_SIDED],
+            kirby_rt.traced[VK_RT_CASTER_KEEP_CCW] + kirby_rt.traced[VK_RT_CASTER_KEEP_CW], slot->capture.vertices,
+            slot->capture.capacity, at ? skipped : " none");
+    }
+}
+
+static unsigned rt_scene_receiver(const Prog *program, uint8_t effects) {
+    if (!effects || !kirby_rt.soft_slot || g_interp_replaying || program->gi
+        || kirby_rt.soft_frame != renderer_exec_frame()) return 0;
+    for (unsigned i = 1; i < KIRBY_SHADOW_RECEIVER_COUNT; ++i) {
+        if (i != KIRBY_RT_DEFERRED_RECEIVER && !(effects & KIRBY_RT_SHADOWS)) continue;
+        const KirbyShadowReceiver *receiver = &kirby_shadow_receivers[i];
+        if (g_cur_fs_hash != receiver->draw_hash || receiver->sampler >= program->fi->ntex) continue;
+        const NvnTexture *map = shader_texture_object(STAGE_FRAGMENT, &program->fi->tex[receiver->sampler]);
+        if (map && rt_shadow_texture_known(map->debug_id) &&
+            shader_stage_hash(&st.program->stages[1]) == receiver->shader_hash) return i;
+    }
+    return 0;
+}
+
+// ================================================================== NVIDIA DLSS (dlss.c, dlss_mv.c, docs/dlss.md)
+// Kirby 1.0.0's frame: the G-buffer pass (6 colour targets and the scene depth), forward passes on that depth, bloom,
+// the tonemap into an RGBA8 sRGB image, then the HUD into it. DLSS takes the 3D drawn with a
+// sub-pixel offset that changes every frame (the jitter), motion vectors and the depth:
+//   - draws on the scene depth with the depth test on, but not full-screen quads, get the viewport moved by the jitter;
+//   - the camera is read at the G-buffer pass: vertex uniform slot 3 holds the projection (rows), then the view's three
+//     rows (found with LARECOMP_INTERP_DUMP: 808 of 1190 draws in Level1/Stage1 read it);
+//   - when the tonemap starts, the motion vectors are computed from the depth and both frames' cameras (dlss_mv.c);
+//   - the window step (post_process) upscales the game image with them in place of FSR 1.
+// Objects supply their own motion where paired. The HUD is unjittered and gets the current-color bias mask.
+// LARECOMP_DLSS=1 only; LARECOMP_DLSS_JITTER_SIGN=-1 passes DLSS the jitter negated (a test of the convention).
+typedef struct {
+    uint64_t frame;
+    NvnTexture *depth;           // the G-buffer pass's depth this frame (its debug id: the same texture)
+    uint64_t depth_id;
+    bool camera;                 // proj / view read this frame
+    double proj[16], view[16];   // rows
+    float origin[2], size[2];    // the G-buffer viewport in the target, pixels (before the jitter)
+    bool flip_y;
+} DlssScene;
+
+typedef struct { VkImage image; VmaAllocation mem; VkImageView view; uint32_t w, h; VkFormat format; } DlssImage;
+
+static struct {
+    bool tried, ok;               // the motion vector pipeline
+    VkDlssMvPass pass;
+    DlssScene cur, prev;
+    float jitter[2];              // this frame's (cur.frame)
+    DlssImage mv[2], out, light_bias[2];
+    uint64_t light_frame[2];
+    // what the window step upscales with, made at the tonemap (taken once)
+    bool ready, reset;
+    float ready_jitter[2], ready_origin[2], ready_size[2];
+    VkImageView ready_depth, ready_mv;
+    VkImage ready_depth_image, ready_mv_image;
+    VkFormat ready_depth_format;
+    uint64_t mv_frame;            // the frame the motion vectors were last made for
+    VkImageView ready_object;     // the objects' motion (or none)
+    uint64_t ready_frame, ready_color_id;
+    // the feature as created
+    uint32_t feat_w, feat_h, feat_ow, feat_oh;
+    int feat_q;
+    bool feat_ok;
+    uint64_t feat_seq;
+    uint64_t evaluated, repeats, fallbacks, remaps;
+    uint64_t skip_no_scene, skip_no_camera, skip_frame;  // (tonemaps without motion vectors, and why)
+    uint64_t tonemaps, mv_made, skip_again, skip_no_depth;
+    // the last image upscaled: a present showing it again (a 30 fps frame on two vsyncs) shows the same output
+    VkImage last_image;
+    uint64_t last_frame, last_color_id;
+    uint32_t last_cw, last_ch, last_ow, last_oh;
+} kdlss;
+
+static bool dlss_on(void) { return g_vk.dlss && vk_dlss_wanted() && !g_interp_replaying; }
+
+static float halton(uint32_t i, uint32_t base) {
+    float f = 1, r = 0;
+    for (; i; i /= base) f /= (float)base, r += f * (float)(i % base);
+    return r;
+}
+
+static bool dlss_image(DlssImage *d, uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage) {
+    if (d->image && d->w == w && d->h == h && d->format == format) return true;
+    if (d->image) {
+        vk_defer_view(d->view);
+        vk_defer_image(d->image, d->mem);
+        *d = (DlssImage){0};
+    }
+    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
+                            .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+                            .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
+    VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+    if (vmaCreateImage(g_vk.vma, &ci, &ai, &d->image, &d->mem, NULL) != VK_SUCCESS) return false;
+    VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = d->image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                .format = format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (vkCreateImageView(g_vk.dev, &vi, NULL, &d->view) != VK_SUCCESS) {
+        vmaDestroyImage(g_vk.vma, d->image, d->mem);
+        *d = (DlssImage){0};
+        return false;
+    }
+    d->w = w, d->h = h, d->format = format;
+    // Scene/viewport changes can allocate this while the preceding game pass is
+    // still open. Image layout transitions are illegal inside dynamic rendering.
+    vk_end_pass();
+    vk_image_init_layout(vk_cmd(), d->image, VK_IMAGE_ASPECT_COLOR_BIT);
+    return true;
+}
+
+// The camera from the G-buffer draw's vertex uniform slot 3: projection rows (the last one 0, 0, -1, 0), view rows
+static void dlss_read_camera(void) {
+    Range u = st.ubuf[0][3];
+    if (!u.addr || u.size < 112) return;
+    const float *f = (const float *)(uintptr_t)u.addr;
+    if (!(fabsf(f[12]) < 1e-5f && fabsf(f[13]) < 1e-5f && fabsf(f[14] + 1) < 1e-4f && fabsf(f[15]) < 1e-5f && f[0] > 0 && f[5] > 0))
+        return;
+    for (int i = 0; i < 16; i++) kdlss.cur.proj[i] = f[i];
+    for (int i = 0; i < 12; i++) kdlss.cur.view[i] = f[16 + i];
+    kdlss.cur.view[12] = kdlss.cur.view[13] = kdlss.cur.view[14] = 0, kdlss.cur.view[15] = 1;
+    kdlss.cur.camera = true;
+}
+
+// A new frame: keep only the immediately preceding scene for reprojection.
+static void dlss_frame_roll(void) {
+    uint64_t frame = renderer_exec_frame();
+    if (kdlss.cur.frame == frame) return;
+    kdlss.prev = kdlss.cur;
+    kdlss.cur = (DlssScene){.frame = frame};
+    kdlss.jitter[0] = kdlss.jitter[1] = 0.0f;
+}
+
+// Every draw: the frame's scene state; true when this draw is jittered
+static bool dlss_scene_draw(const CmdRec *r) {
+    if (!dlss_on()) return false;
+    dlss_frame_roll();
+    NvnTexture *d = st.rt.depth;
+    if (st.rt.ncolor == 6 && d) {  // (the G-buffer pass: the camera from any of its draws that has it)
+        if (!kdlss.cur.depth) {
+            kdlss.cur.depth = d;
+            kdlss.cur.depth_id = d->debug_id;
+            if (kdlss.last_image && kdlss.last_frame + 1 == kdlss.cur.frame && kdlss.prev.camera) {
+                uint32_t i = (uint32_t)(kdlss.cur.frame % 32) + 1;
+                kdlss.jitter[0] = (halton(i, 2) - 0.5f) * fminf(1, kdlss.prev.size[0] / kdlss.last_cw);
+                kdlss.jitter[1] = (halton(i, 3) - 0.5f) * fminf(1, kdlss.prev.size[1] / kdlss.last_ch);
+            }
+        }
+        if (!kdlss.cur.camera && d == kdlss.cur.depth) dlss_read_camera();
+    }
+    if (!d || !kdlss.cur.depth || d->debug_id != kdlss.cur.depth_id || !st.ds[0]) return false;
+    return r->x[2] > 6;  // (full-screen quads, two-triangle sprites: not jittered)
+}
+
+// ---- objects' own motion (stage 3): the G-buffer draws' corners after the game's vertex shader, captured every frame by
+// transform feedback (the capture variant of the ray-traced shadows' casters) into one of two buffers by frame parity.
+// A draw is the same object in the next frame when its programs, mode, count and instances match and it is that key's
+// same occurrence; the tonemap draws each pair again (dlss_mv.c object pass), and the window step keeps an object's
+// motion only near the camera's (a wrong pair - two copies of a mesh swapped - moves far).
+enum { DLSS_OBJECTS = 4096, DLSS_CAPTURE_VERTICES = 1u << 21, DLSS_CAPTURE_MAX = 1u << 23, DLSS_OCC = 8192 };
+typedef struct { uint64_t key; uint32_t occ, first, count; } DlssObject;
+static struct {
+    bool tried, ok;
+    VkRtCaptureDevice dev;
+    VkRtCapture cap[3];           // (by frame % 3: written in one frame, read in the next, the GPU done with it by the third)
+    uint64_t frame[3], seq[3];    // the frame each holds; its last GPU use
+    bool busy[3];                 // (this frame: the GPU still used it - nothing captured)
+    DlssObject obj[3][DLSS_OBJECTS];
+    uint32_t nobj[3];
+    uint32_t want;                // the captures' size: doubled after one filled (up to DLSS_CAPTURE_MAX)
+    struct { uint64_t key; uint32_t n; } occ[DLSS_OCC];  // this frame's occurrences per key (open addressing)
+    // every eligible G-buffer draw of a frame (by frame % 3): its key, occurrence and its object's uniforms' hash
+    struct { uint64_t key, hash; uint32_t occ; bool changed; } draws[3][DLSS_OBJECTS];
+    uint32_t ndraws[3];
+    uint64_t draws_frame[3];
+    struct { uint64_t key, hash; uint32_t occ; bool changed; } prevmap[DLSS_OCC];  // the previous frame's, by key and occurrence
+    uint64_t prevmap_frame;
+    uint64_t dynamic_draws, static_draws;  // (stats)
+    bool pass_tried, pass_ok, merge_tried, merge_ok;
+    VkDlssObjectPass pass;
+    VkDlssMergePass merge;
+    DlssImage object[2], motion, bias, depth, before_hud;
+    NvnTexture *tonemap;          // the tonemap's target this frame (the HUD draws into it after)
+    uint64_t tonemap_frame, hud_frame;
+    VkImage hud_source;           // the image copied before the HUD
+    uint64_t pairs, unpaired, huds;  // (stats)
+} kdlo;
+
+static bool dlss_object_draw(const CmdRec *r, bool indexed, const Prog *program) {
+    if (!dlss_on() || st.rt.ncolor != 6 || !st.rt.depth || !st.ds[0]) return false;
+    if (program->vs_only || program->gi || program->fi->uses_discard || program->fi->writes_depth) return false;
+    if (r->x[0] != 4 || r->x[2] == 0 || r->x[2] % 3 || (indexed && st.prim_restart)) return false;
+    if ((program->vi->out_mask & 0xFFFFu) == 0xFFFFu) return false;  // (the capture takes the first free varying)
+    uint32_t first_unused = ~program->vi->out_mask & (program->vi->out_mask + 1);
+    return !(program->fi->attr_mask & first_unused);
+}
+
+static uint64_t dlss_draw_key(const CmdRec *r, bool indexed) {
+    uint64_t h = shader_stage_hash(&st.program->stages[0]) * 0x9E3779B97F4A7C15ull ^ shader_stage_hash(&st.program->stages[1]);
+    uint64_t args[4] = {r->x[0], r->x[2], indexed ? r->x[1] : 0xFF, indexed ? r->x[6] : r->x[4]};  // (mode, count, index type, instances)
+    for (int i = 0; i < 4; i++) h = (h ^ args[i]) * 0x100000001B3ull;
+    return h | 1;
+}
+
+static uint32_t dlss_slot(uint64_t key, uint32_t occ) { return (uint32_t)((key ^ occ * 0x9E3779B1u) ^ (key >> 29)) & (DLSS_OCC - 1); }
+
+// An eligible G-buffer draw: its key and occurrence this frame; true when its object's world matrix changed since the
+// same draw last frame, or it is new: then it is captured. Still scenery keeps the camera's motion, and costs nothing.
+// (An object animated in place - bones, not its world matrix - keeps the camera's too.)
+static bool dlss_object_dynamic(const CmdRec *r, bool indexed, uint64_t *key_out, uint32_t *occ_out) {
+    dlss_frame_roll();
+    uint64_t frame = kdlss.cur.frame;
+    int i = (int)(frame % 3);
+    if (kdlo.draws_frame[i] != frame) {
+        kdlo.draws_frame[i] = frame, kdlo.ndraws[i] = 0;
+        memset(kdlo.occ, 0, sizeof kdlo.occ);
+    }
+    uint64_t key = dlss_draw_key(r, indexed);
+    uint32_t h = (uint32_t)(key ^ key >> 29) & (DLSS_OCC - 1), occ = 0;
+    for (uint32_t probe = 0; probe < DLSS_OCC; probe++, h = (h + 1) & (DLSS_OCC - 1)) {
+        if (kdlo.occ[h].key == key) { occ = ++kdlo.occ[h].n; break; }
+        if (!kdlo.occ[h].key) { kdlo.occ[h].key = key, kdlo.occ[h].n = occ = 1; break; }
+    }
+    // the object's world matrix: vertex slot 0's first three rows (Level1/Stage1, LARECOMP_INTERP_DUMP: while the camera
+    // moved they stayed the same in 97% of the draws, the rows after them - the camera's - changed in all; slot 1 changed
+    // in 95%: no measure of the object's own motion)
+    uint64_t hash = 0xCBF29CE484222325ull;
+    Range u = st.ubuf[0][0];
+    if (u.addr && u.size >= 48) {
+        const uint64_t *w = (const uint64_t *)(uintptr_t)u.addr;
+        for (int k = 0; k < 6; k++) hash = (hash ^ w[k]) * 0x100000001B3ull;
+    }
+    *key_out = key, *occ_out = occ;
+    // the previous frame's draws by key and occurrence (made once a frame)
+    int pi = (int)(kdlss.prev.frame % 3);
+    if (kdlo.prevmap_frame != frame) {
+        kdlo.prevmap_frame = frame;
+        memset(kdlo.prevmap, 0, sizeof kdlo.prevmap);
+        if (pi != i && kdlo.draws_frame[pi] == kdlss.prev.frame)
+            for (uint32_t j = 0; j < kdlo.ndraws[pi]; j++) {
+                uint32_t m = dlss_slot(kdlo.draws[pi][j].key, kdlo.draws[pi][j].occ);
+                while (kdlo.prevmap[m].key) m = (m + 1) & (DLSS_OCC - 1);
+                kdlo.prevmap[m].key = kdlo.draws[pi][j].key, kdlo.prevmap[m].occ = kdlo.draws[pi][j].occ;
+                kdlo.prevmap[m].hash = kdlo.draws[pi][j].hash, kdlo.prevmap[m].changed = kdlo.draws[pi][j].changed;
+            }
+    }
+    // captured when its world matrix changed, and the frame after (the game moves its world every other frame at 60:
+    // the frame between must be there to pair the next move with)
+    bool changed = true, capture = true;
+    for (uint32_t m = dlss_slot(key, occ); kdlo.prevmap[m].key; m = (m + 1) & (DLSS_OCC - 1))
+        if (kdlo.prevmap[m].key == key && kdlo.prevmap[m].occ == occ) {
+            changed = kdlo.prevmap[m].hash != hash;
+            capture = changed || kdlo.prevmap[m].changed;
+            break;
+        }
+    if (kdlo.ndraws[i] < DLSS_OBJECTS) kdlo.draws[i][kdlo.ndraws[i]++] = (typeof(kdlo.draws[0][0])){key, hash, occ, changed};
+    if (capture) kdlo.dynamic_draws++;
+    else kdlo.static_draws++;
+    return capture;
+}
+
+// This frame's capture buffer (made, grown and cleared at the frame's first G-buffer draw), or NULL
+static VkRtCapture *dlss_object_capture(void) {
+    if (!kdlo.tried) {
+        kdlo.tried = true;
+        kdlo.ok = vk_rt_capture_init(&kdlo.dev, g_vk.phys, g_vk.dev, g_vk.vma);
+        kdlo.want = DLSS_CAPTURE_VERTICES;
+        if (!kdlo.ok) LOG("[dlss] transform feedback unavailable: objects move with the camera\n");
+    }
+    if (!kdlo.ok) return NULL;
+    dlss_frame_roll();
+    uint64_t frame = kdlss.cur.frame;
+    int i = (int)(frame % 3);
+    VkRtCapture *cap = &kdlo.cap[i];
+    if (kdlo.frame[i] == frame) return cap->buffer && !kdlo.busy[i] ? cap : NULL;
+    kdlo.frame[i] = frame, kdlo.nobj[i] = 0;
+    kdlo.busy[i] = kdlo.seq[i] > vk_completed_seq();  // (three frames ago's: its last reader should be done)
+    if (kdlo.busy[i]) return NULL;
+    if (cap->buffer && cap->capacity < kdlo.want) vk_rt_capture_destroy(&kdlo.dev, cap);
+    if (!cap->buffer && vk_rt_capture_create(&kdlo.dev, kdlo.want, cap) != VK_SUCCESS) {
+        kdlo.want = DLSS_CAPTURE_VERTICES;
+        if (vk_rt_capture_create(&kdlo.dev, kdlo.want, cap) != VK_SUCCESS) return NULL;
+    }
+    cap->vertices = 0;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    RtClearCall clear = {cap->buffer};
+    rec_CmdCall(cb, rt_clear_call, &clear, sizeof clear);
+    kdlo.seq[i] = vk_pending_seq();
+    return cap;
+}
+
+// A captured draw's place: the capture it goes into, or NULL (the capture is full: it is grown for a later frame)
+static VkRtCapture *dlss_object_reserve(uint64_t key, uint32_t occ, uint32_t vertices, uint32_t instances,
+                                        VkDeviceSize *offset, VkDeviceSize *size) {
+    int i = (int)(kdlss.cur.frame % 3);
+    VkRtCapture *cap = &kdlo.cap[i];
+    if (!cap->buffer || kdlo.busy[i] || kdlo.frame[i] != kdlss.cur.frame || kdlo.nobj[i] >= DLSS_OBJECTS) return NULL;
+    uint32_t first = cap->vertices;
+    if (!vk_rt_capture_reserve(cap, vertices, instances, offset, size)) {
+        if (cap->capacity < DLSS_CAPTURE_MAX && kdlo.want <= cap->capacity) {
+            kdlo.want = cap->capacity * 2;
+            LOG("[dlss] the object capture filled %u vertices; growing it to %u\n", cap->capacity, kdlo.want);
+        }
+        return NULL;
+    }
+    kdlo.obj[i][kdlo.nobj[i]++] = (DlssObject){key, occ, first, cap->vertices - first};
+    kdlo.seq[i] = vk_pending_seq();
+    return cap;
+}
+
+// The pairs of this frame's captured draws with last frame's (same key and occurrence, same vertex count)
+static uint32_t dlss_object_pairs(VkDlssObjectPair *pairs, uint32_t max) {
+    int ci = (int)(kdlss.cur.frame % 3), pi = (int)(kdlss.prev.frame % 3);
+    if (ci == pi || kdlo.frame[ci] != kdlss.cur.frame || kdlo.frame[pi] != kdlss.prev.frame || !kdlo.nobj[pi]) return 0;
+    static struct { uint64_t key; uint32_t occ, idx; } map[DLSS_OCC];
+    memset(map, 0, sizeof map);
+    for (uint32_t j = 0; j < kdlo.nobj[pi]; j++) {
+        const DlssObject *o = &kdlo.obj[pi][j];
+        uint32_t h = (uint32_t)((o->key ^ o->occ * 0x9E3779B1u) ^ (o->key >> 29)) & (DLSS_OCC - 1);
+        while (map[h].key) h = (h + 1) & (DLSS_OCC - 1);
+        map[h].key = o->key, map[h].occ = o->occ, map[h].idx = j;
+    }
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < kdlo.nobj[ci] && n < max; j++) {
+        const DlssObject *o = &kdlo.obj[ci][j];
+        uint32_t h = (uint32_t)((o->key ^ o->occ * 0x9E3779B1u) ^ (o->key >> 29)) & (DLSS_OCC - 1);
+        for (; map[h].key; h = (h + 1) & (DLSS_OCC - 1)) {
+            if (map[h].key != o->key || map[h].occ != o->occ) continue;
+            const DlssObject *p = &kdlo.obj[pi][map[h].idx];
+            if (p->count == o->count) pairs[n++] = (VkDlssObjectPair){o->first, p->first, o->count};
+            break;
+        }
+    }
+    kdlo.pairs += n, kdlo.unpaired += kdlo.nobj[ci] - n;
+    static uint64_t calls;
+    if (++calls % 300 == 0)
+        LOG("[dlss] objects frame %llu (buffer %d, %u captured of %u draws) with frame %llu (buffer %d, %u captured of %u): "
+            "%u pairs\n", (unsigned long long)kdlss.cur.frame, ci, kdlo.nobj[ci], kdlo.ndraws[ci],
+            (unsigned long long)kdlss.prev.frame, pi, kdlo.nobj[pi], kdlo.ndraws[pi], n);
+    return n;
+}
+
+typedef struct { VkImageView target, depth; VkRect2D area; VkViewport viewport; VkBuffer cur, prev; uint32_t n; } DlssObjectCall;
+static void dlss_object_call(VkCommandBuffer cb, const void *data) {
+    const DlssObjectCall *c = data;
+    vk_dlss_object_record(cb, &kdlo.pass, c->target, c->depth, c->area, c->viewport, c->cur, c->prev,
+                          (const VkDlssObjectPair *)(c + 1), c->n);
+}
+
+// (at the tonemap, after the camera's motion) the objects' motion into object[parity]: false when there is none
+static bool dlss_object_motion(TexBackend *depth) {
+    if (!kdlo.ok) return false;
+    if (!kdlo.pass_tried) {
+        kdlo.pass_tried = true;
+        char diag[512] = "";
+        VkResult r = vk_dlss_object_create(g_vk.dev, depth->format, &kdlo.pass, diag, sizeof diag);
+        kdlo.pass_ok = r == VK_SUCCESS;
+        if (!kdlo.pass_ok) LOG("[dlss] object motion pass failed (%d %s)\n", r, diag);
+    }
+    DlssImage *target = &kdlo.object[kdlss.cur.frame & 1];
+    if (!kdlo.pass_ok || !dlss_image(target, depth->width, depth->height, VK_FORMAT_R16G16_SFLOAT,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+    static VkDlssObjectPair pairs[DLSS_OBJECTS];
+    uint32_t n = dlss_object_pairs(pairs, DLSS_OBJECTS);
+    static const VkComponentMapping id = {0};
+    VkImageView dv = vk_image_view(depth, VK_IMAGE_VIEW_TYPE_2D, depth->format, 0, 1, 0, 1, id,
+                                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    if (!dv) return false;
+    int ci = (int)(kdlss.cur.frame % 3), pi = (int)(kdlss.prev.frame % 3);
+    size_t size = sizeof(DlssObjectCall) + n * sizeof(VkDlssObjectPair);
+    DlssObjectCall *call = malloc(size);
+    if (!call) return false;
+    float x = kdlss.cur.origin[0], y = kdlss.cur.origin[1], w = kdlss.cur.size[0], h = kdlss.cur.size[1];
+    *call = (DlssObjectCall){
+        .target = target->view, .depth = dv,
+        .area = {{(int32_t)x, (int32_t)y}, {(uint32_t)lroundf(w), (uint32_t)lroundf(h)}},
+        .viewport = {x + kdlss.jitter[0], y + h + kdlss.jitter[1], w, -h, 0, 1},  // (as set_viewport, jittered)
+        .cur = kdlo.cap[ci].buffer, .prev = kdlo.cap[pi].buffer ? kdlo.cap[pi].buffer : kdlo.cap[ci].buffer, .n = n,
+    };
+    memcpy(call + 1, pairs, n * sizeof *pairs);
+    VkCommandBuffer cb = vk_cmd();
+    gp_mark(cb, "dlss: object motion (%u pairs)", n);
+    rec_CmdCall(cb, dlss_object_call, call, (uint32_t)size);
+    free(call);
+    kdlo.seq[ci] = kdlo.seq[pi] = vk_pending_seq();
+    return true;
+}
+
+// Before the first overlay on the tonemap's target, save its color. Both depth-tested and depthless
+// overlays stay unjittered, and their changed pixels get the DLSS current-color mask.
+static void dlss_hud_draw(void) {
+    if (!dlss_on() || !kdlo.tonemap || kdlo.tonemap_frame != kdlss.cur.frame || kdlo.hud_frame == kdlss.cur.frame
+        || st.rt.ncolor < 1 || st.rt.color[0] != kdlo.tonemap) return;
+    TexBackend *t = kdlo.tonemap->backend;
+    if (!t || !t->image) return;
+    kdlo.hud_frame = kdlss.cur.frame;  // (one try a frame)
+    kdlo.hud_source = VK_NULL_HANDLE;
+    if (!dlss_image(&kdlo.before_hud, t->width, t->height, VK_FORMAT_R8G8B8A8_UNORM,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    VkImageCopy region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                          .extent = {t->width, t->height, 1}};
+    rec_CmdCopyImage(cb, t->image, VK_IMAGE_LAYOUT_GENERAL, kdlo.before_hud.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    vk_full_barrier(cb);
+    kdlo.hud_source = t->image;
+}
+
+static double det3(const double *m, int a, int b, int c, int r0, int r1, int r2) {
+    return m[r0 * 4 + a] * (m[r1 * 4 + b] * m[r2 * 4 + c] - m[r1 * 4 + c] * m[r2 * 4 + b])
+         - m[r0 * 4 + b] * (m[r1 * 4 + a] * m[r2 * 4 + c] - m[r1 * 4 + c] * m[r2 * 4 + a])
+         + m[r0 * 4 + c] * (m[r1 * 4 + a] * m[r2 * 4 + b] - m[r1 * 4 + b] * m[r2 * 4 + a]);
+}
+static bool inverse4(const double *m, double *out) {  // (rows; the adjugate over the determinant)
+    double cof[16];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            int rr[3], cc[3], nr = 0, nc = 0;
+            for (int i = 0; i < 4; i++) { if (i != r) rr[nr++] = i; if (i != c) cc[nc++] = i; }
+            double d = det3(m, cc[0], cc[1], cc[2], rr[0], rr[1], rr[2]);
+            cof[r * 4 + c] = ((r + c) & 1) ? -d : d;
+        }
+    double det = 0;
+    for (int c = 0; c < 4; c++) det += m[c] * cof[c];
+    if (fabs(det) < 1e-12) return false;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) out[r * 4 + c] = cof[c * 4 + r] / det;
+    return true;
+}
+static void mul4(const double *a, const double *b, double *out) {
+    double t[16];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) t[r * 4 + c] = a[r * 4] * b[c] + a[r * 4 + 1] * b[4 + c] + a[r * 4 + 2] * b[8 + c] + a[r * 4 + 3] * b[12 + c];
+    memcpy(out, t, sizeof t);
+}
+
+static bool rt_local_enabled(void) {
+    return g_vk.rt_shadows && g_vk.rt_emitter_capture && g_settings.rt_local_lights && !g_interp_replaying;
+}
+
+static void rt_local_diagnostics(void) {
+    const char *path = getenv("LARECOMP_RT_LIGHT_DIAGNOSTICS");
+    if (!path || !*path) return;
+    uint64_t completed = vk_completed_seq();
+    for (unsigned i=0;i<KIRBY_EMITTER_SLOTS;++i) {
+        KirbyEmitterSlot *slot=&kirby_rt.emitters[i];
+        if (!slot->publish_seq || slot->publish_seq>completed) continue;
+        FILE *file=fopen(path,"ab");
+        if (!file) return;
+        fprintf(file,"{\"frame\":%llu,\"draws\":%u,\"lights\":[",(unsigned long long)slot->frame,slot->count);
+        unsigned count=0;
+        if (slot->resolved_frame==slot->frame && slot->resolved_mapped &&
+            vmaInvalidateAllocation(g_vk.vma,slot->lights.allocation,0,VK_WHOLE_SIZE)==VK_SUCCESS) {
+            for (unsigned j=0;j<KIRBY_RT_EMITTERS;++j) {
+                const KirbyLocalLight *light=&slot->resolved_mapped[j];
+                if (!(light->color_energy[3]>0)) continue;
+                fprintf(file,"%s{\"position\":[%.6f,%.6f,%.6f],\"rgb\":[%.6f,%.6f,%.6f],\"energy\":%.6f}",
+                    count++ ? "," : "",light->position[0],light->position[1],light->position[2],
+                    light->color_energy[0],light->color_energy[1],light->color_energy[2],light->color_energy[3]);
+            }
+        }
+        fputs("]}\n",file);
+        fclose(file);
+        slot->publish_seq=0;
+    }
+}
+
+// Match the HDR color and depth attachments of the verified deferred draw. All lighting
+// data stays on the GPU and is consumed before this frame's first HDR post-process read.
+static bool rt_local_begin(void) {
+    if (!rt_local_enabled() || st.rt.ncolor != 1 || !st.rt.color[0] || !st.rt.depth) return false;
+    const uint64_t frame = renderer_exec_frame();
+    if (kirby_rt.emitter_color && kirby_rt.emitter_frame == frame)
+        return kirby_rt.emitter_write && kirby_rt.emitter_color == st.rt.color[0]->debug_id &&
+               kirby_rt.emitter_depth == st.rt.depth->debug_id;
+    kirby_rt.emitter_frame = frame;
+    kirby_rt.emitter_color = kirby_rt.emitter_depth = 0;
+    kirby_rt.emitter_write = NULL;
+    local_replay.ready = false;
+    rt_local_diagnostics();
+    Range u = st.ubuf[STAGE_FRAGMENT][3];
+    if (!u.addr || u.size < 128) return false;
+    const float *f = (const float *)(uintptr_t)u.addr;
+    for (unsigned i = 0; i < 31; ++i) if (!isfinite(f[i])) return false;
+    if (!(f[0] > 0 && f[5] > 0 && fabsf(f[14] + 1.0f) < 1e-4f && fabsf(f[15]) < 1e-5f)) return false;
+    double projection[16], view[16] = {[15] = 1.0}, transform[16], inverse[16];
+    for (int i = 0; i < 16; ++i) projection[i] = f[i];
+    for (int i = 0; i < 12; ++i) view[i] = f[16 + i];
+    mul4(projection, view, transform);
+    if (!inverse4(transform, inverse)) return false;
+
+    if (!kirby_rt.light_resolve_tried) {
+        kirby_rt.light_resolve_tried = true;
+        char error[1024] = "";
+        VkResult result = vk_rt_light_resolve_create(g_vk.dev, g_vk.vma, &kirby_rt.light_resolve, error, sizeof error);
+        if (result != VK_SUCCESS) {
+            LOG("[rt-lights] Current-frame resolve failed (%d): %s\n", result, error);
+            vk_rt_light_resolve_destroy(g_vk.dev, &kirby_rt.light_resolve);
+        }
+    }
+    if (!kirby_rt.light_resolve.pipeline) return false;
+    KirbyEmitterSlot *write = &kirby_rt.emitters[frame % KIRBY_EMITTER_SLOTS];
+    if (write->seq <= vk_completed_seq()) {
+        write->frame = frame;
+        write->count = 0;
+        write->publish_seq = 0;
+        write->resolved_frame = 0;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) write->clip_to_world[4*c+r] = (float)inverse[4*r+c];
+        kirby_rt.emitter_write = write;
+    }
+    kirby_rt.emitter_color = st.rt.color[0]->debug_id;
+    kirby_rt.emitter_depth = st.rt.depth->debug_id;
+    return kirby_rt.emitter_write != NULL;
+}
+
+static bool rt_local_copy_range(Range *range, void **copy, size_t *capacity, size_t limit) {
+    if (!range->addr || !range->size) return true;
+    size_t size = range->size < limit ? (size_t)range->size : limit;
+    if (*capacity < size) {
+        void *p = realloc(*copy, size);
+        if (!p) return false;
+        *copy = p; *capacity = size;
+    }
+    memcpy(*copy, (const void *)(uintptr_t)range->addr, size);
+    *range = (Range){(uint64_t)(uintptr_t)*copy, size};
+    return true;
+}
+
+static void rt_local_save(CmdRec *draw, bool indexed, const Prog *program) {
+    // The verified deferred shader uses a non-indexed full-screen triangle/quad.
+    // Restrict the replay to that shape; never replay arbitrary scene geometry.
+    if (indexed || draw->x[2] > 6 || draw->x[1] > 6) return;
+    local_replay.ready = false;
+    local_replay.state = st;
+    local_replay.draw = *draw;
+    local_replay.frame = renderer_exec_frame();
+    // Bindings unused by this fullscreen program can still point into old scene
+    // allocations. Never dereference them just to retain a deferred lighting draw.
+    const ShaderInfo *info[2] = {program->vi,program->fi};
+    for (unsigned s = 0; s < 2; ++s) for (unsigned i = 0; i < 18; ++i) {
+        bool read = i+3 < 18 && (info[s]->cbuf_mask & (1u << (i+3)));
+        if (s == STAGE_FRAGMENT && i < 2) read = true; // camera and light transforms in the RT variant
+        if (!read) local_replay.state.ubuf[s][i] = (Range){0};
+        else if (!rt_local_copy_range(&local_replay.state.ubuf[s][i], &local_replay.uniforms[s][i],
+                                      &local_replay.uniform_sizes[s][i], 65536)) return;
+    }
+    uint32_t streams = 0;
+    for (unsigned i=0;i<32 && i<(unsigned)st.nattrib;++i) {
+        uint32_t attribute=st.attrib[i], stream=(attribute >> 8) & 31;
+        if ((program->vi->attr_mask & (1u << i)) && (attribute & 255) && stream < 16) streams |= 1u << stream;
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!(streams & (1u << i))) local_replay.state.vbuf[i] = (Range){0};
+        else if (!rt_local_copy_range(&local_replay.state.vbuf[i], &local_replay.vertices[i],
+                                      &local_replay.vertex_sizes[i], 65536)) return;
+    }
+    local_replay.ready = true;
+}
+
+static bool rt_local_emitter_draw(const Prog *program) {
+    KirbyEmitterSlot *write = kirby_rt.emitter_write;
+    if (!rt_local_enabled() || !write || write->frame != renderer_exec_frame() || write->count >= KIRBY_RT_EMITTERS ||
+        st.rt.ncolor != 1 || !st.rt.color[0] || st.rt.color[0]->debug_id != kirby_rt.emitter_color ||
+        !st.rt.depth || st.rt.depth->debug_id != kirby_rt.emitter_depth || !st.ds[0] || st.ds[1] ||
+        program->gi || program->fi->writes_depth || (program->fi->out_mask & 7) != 7 ||
+        !(st.color_state[0] & 1) || (st.channel_mask & 7) != 7 ||
+        fabsf(st.depth_range[0][0]) > 1e-6f || fabsf(st.depth_range[0][1] - 1.0f) > 1e-6f)
+        return false;
+    // Early fragment tests must not move any stencil writes ahead of the original shader.
+    if (st.ds[3]) {
+        uint32_t ops = st.ds[5] | (uint32_t)st.ds[6] << 8 | (uint32_t)st.ds[7] << 16;
+        for (int face = 0; face < 2; ++face, ops >>= 12)
+            if ((st.stencil_mask[face] & 0xFF) &&
+                (stencil_op(ops & 15) != VK_STENCIL_OP_KEEP || stencil_op((ops >> 4) & 15) != VK_STENCIL_OP_KEEP ||
+                 stencil_op((ops >> 8) & 15) != VK_STENCIL_OP_KEEP)) return false;
+    }
+    const uint8_t *blend = st.blend[0];
+    if (g_cur_fs_hash == UINT64_C(0x626e24cff00bfe7c) &&
+        kirby_rt_reflective_material(shader_stage_hash(&st.program->stages[0]),
+                                    shader_stage_hash(&st.program->stages[1]))) return false;
+    return blend_op(blend[5]) == VK_BLEND_OP_ADD && (blend[1] == 2 || blend[1] == 5) &&
+           (blend[2] == 2 || blend[2] == 6);
+}
+
+static bool rt_local_reserve(void) {
+    KirbyEmitterSlot *slot = kirby_rt.emitter_write;
+    VkDeviceSize size = KIRBY_RT_EMITTERS * KIRBY_RT_EMITTER_SHARDS * sizeof(KirbyEmitterMoments);
+    if (!slot->buffer.buffer) {
+        VkBufferCreateInfo buffer = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VmaAllocationCreateInfo allocation = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+        if (vmaCreateBuffer(g_vk.vma, &buffer, &allocation, &slot->buffer.buffer, &slot->buffer.allocation, NULL) != VK_SUCCESS)
+            return false;
+        slot->buffer.size = size;
+    }
+    if (!slot->lights.buffer) {
+        VkBufferCreateInfo buffer = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size=KIRBY_RT_EMITTERS * sizeof(KirbyLocalLight), .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        VmaAllocationCreateInfo allocation = {.usage=VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+            .flags=VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+        VmaAllocationInfo info;
+        if (vmaCreateBuffer(g_vk.vma,&buffer,&allocation,&slot->lights.buffer,&slot->lights.allocation,&info)!=VK_SUCCESS)
+            return false;
+        slot->lights.size=buffer.size;
+        slot->resolved_mapped=info.pMappedData;
+    }
+    if (!slot->pool) {
+        VkDescriptorPoolSize buffers = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+        VkDescriptorPoolCreateInfo pool = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets=1, .poolSizeCount=1, .pPoolSizes=&buffers};
+        if (vkCreateDescriptorPool(g_vk.dev, &pool, NULL, &slot->pool) != VK_SUCCESS) return false;
+        VkDescriptorSetAllocateInfo alloc = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool=slot->pool, .descriptorSetCount=1, .pSetLayouts=&kirby_rt.light_resolve.descriptors};
+        if (vkAllocateDescriptorSets(g_vk.dev, &alloc, &slot->set) != VK_SUCCESS) return false;
+    }
+    if (slot->count == 0) {
+        // Fragment atomics stay in device memory; no PCIe/system-memory round trips.
+        vk_end_pass();
+        VkCommandBuffer command=vk_cmd();
+        rec_CmdFillBuffer(command,slot->buffer.buffer,0,size,0);
+        VkBufferMemoryBarrier2 memory={.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask=VK_PIPELINE_STAGE_2_CLEAR_BIT,.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .buffer=slot->buffer.buffer,.size=VK_WHOLE_SIZE};
+        VkDependencyInfo info={.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,.bufferMemoryBarrierCount=1,.pBufferMemoryBarriers=&memory};
+        rec_CmdPipelineBarrier2(command,&info);
+    }
+    return true;
+}
+
+void vk_rt_local_finish_frame(void) {
+    KirbyEmitterSlot *slot = kirby_rt.emitter_write;
+    if (!slot || !slot->buffer.buffer || slot->frame != renderer_exec_frame() || slot->publish_seq) return;
+    slot->publish_seq = slot->seq = vk_pending_seq();
+    if (!getenv("LARECOMP_RT_LIGHT_DIAGNOSTICS")) return;
+    VkCommandBuffer cb = vk_cmd();
+    VkBufferMemoryBarrier2 barriers[2] = {{.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = slot->buffer.buffer, .size = VK_WHOLE_SIZE}};
+    barriers[1] = barriers[0];
+    barriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    barriers[1].buffer = slot->lights.buffer;
+    VkDependencyInfo info = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                             .bufferMemoryBarrierCount = slot->lights.buffer ? 2 : 1, .pBufferMemoryBarriers = barriers};
+    rec_CmdPipelineBarrier2(cb, &info);
+}
+
+typedef struct { unsigned set; VkImageView depth, mv; VkSampler sampler; VkDlssMvParams params; } DlssMvCall;
+static void dlss_mv_call(VkCommandBuffer cb, const void *data) {
+    const DlssMvCall *c = data;
+    vk_dlss_mv_record(g_vk.dev, cb, &kdlss.pass, c->set, c->depth, c->sampler, c->mv, &c->params);
+}
+
+// The tonemap's first draw (an RGBA8 sRGB target, no depth, after the G-buffer pass): the motion vectors
+static void dlss_before_draw(void) {
+    if (!dlss_on() || st.rt.ncolor != 1 || st.rt.depth || !st.rt.color[0] || st.rt.color[0]->format != 0x38) return;
+    if (++kdlss.tonemaps % 300 == 0)
+        LOG("[dlss] %llu RGBA8 sRGB draws without depth: motion vectors %llu, already this frame %llu, no scene %llu, "
+            "no camera %llu, other frame %llu, no depth %llu; upscaled %llu, shown again %llu, "
+            "FSR 1 %llu\n", (unsigned long long)kdlss.tonemaps, (unsigned long long)kdlss.mv_made, (unsigned long long)kdlss.skip_again,
+            (unsigned long long)kdlss.skip_no_scene, (unsigned long long)kdlss.skip_no_camera,
+            (unsigned long long)kdlss.skip_frame, (unsigned long long)kdlss.skip_no_depth,
+            (unsigned long long)kdlss.evaluated, (unsigned long long)kdlss.repeats, (unsigned long long)kdlss.fallbacks);
+    if (kdlss.mv_made && kdlss.mv_frame == kdlss.cur.frame) { kdlss.skip_again++; return; }
+    if (!kdlss.cur.depth) { kdlss.skip_no_scene++; return; }
+    if (!kdlss.cur.camera) { kdlss.skip_no_camera++; return; }
+    if (kdlss.cur.frame != renderer_exec_frame()) { kdlss.skip_frame++; return; }
+    if (!kdlss.tried) {
+        kdlss.tried = true;
+        char diag[512] = "";
+        VkResult r = vk_dlss_mv_create(g_vk.dev, &kdlss.pass, diag, sizeof diag);
+        kdlss.ok = r == VK_SUCCESS;
+        if (!kdlss.ok) LOG("[dlss] motion vector pass failed (%d %s)\n", r, diag);
+    }
+    TexBackend *db = kdlss.cur.depth && kdlss.cur.depth->debug_id == kdlss.cur.depth_id ? kdlss.cur.depth->backend : NULL;
+    float x = kdlss.cur.origin[0], y = kdlss.cur.origin[1], w = kdlss.cur.size[0], h = kdlss.cur.size[1];
+    if (!kdlss.ok || !db || !db->image || !(x >= 0 && y >= 0 && w >= 1 && h >= 1 &&
+        x + w <= db->width + 0.01f && y + h <= db->height + 0.01f)) { kdlss.skip_no_depth++; return; }
+    DlssImage *mv = &kdlss.mv[kdlss.cur.frame & 1];
+    if (!dlss_image(mv, db->width, db->height, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return;
+    static const VkComponentMapping id = {0};
+    VkImageView dv = vk_image_view(db, VK_IMAGE_VIEW_TYPE_2D, db->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT);
+    if (!dv) return;
+    bool continuous = kdlss.prev.camera && kdlss.prev.frame + 1 == kdlss.cur.frame &&
+                      kdlss.prev.flip_y == kdlss.cur.flip_y &&
+                      fabsf(kdlss.prev.size[0] - w) < 0.5f && fabsf(kdlss.prev.size[1] - h) < 0.5f &&
+                      fabsf(kdlss.prev.origin[0] - x) < 0.5f && fabsf(kdlss.prev.origin[1] - y) < 0.5f;
+    double moved = 0;
+    for (int i = 0; i < 12; i++)
+        moved = fmax(moved, fabs(kdlss.cur.view[i] - kdlss.prev.view[i]) * (i % 4 == 3 ? 1 : 20));
+    for (int i = 0; i < 16; i++)
+        moved = fmax(moved, 40 * fabs(kdlss.cur.proj[i] - kdlss.prev.proj[i]));
+    continuous = continuous && moved <= 10;
+
+    double ip[16], iv[16], m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    continuous = continuous && inverse4(kdlss.cur.proj, ip) && inverse4(kdlss.cur.view, iv);
+    if (continuous) {
+        // Current NDC -> current view -> world -> previous view -> previous clip space.
+        mul4(iv, ip, m);
+        mul4(kdlss.prev.view, m, m);
+        mul4(kdlss.prev.proj, m, m);
+    } else kdlss.reset = true;
+    DlssMvCall call = {.set = (unsigned)kdlss.cur.frame, .depth = dv, .mv = mv->view, .sampler = vk_default_sampler(false)};
+    for (int i = 0; i < 16; i++) call.params.m[i] = (float)m[i];
+    memcpy(call.params.origin, kdlss.cur.origin, sizeof call.params.origin);
+    memcpy(call.params.size, kdlss.cur.size, sizeof call.params.size);
+    memcpy(call.params.jitter, kdlss.jitter, sizeof call.params.jitter);
+    call.params.flip_y = kdlss.cur.flip_y;
+    vk_end_pass();
+    VkCommandBuffer cb = vk_cmd();
+    gp_mark(cb, "dlss: motion vectors %ux%u", (uint32_t)kdlss.cur.size[0], (uint32_t)kdlss.cur.size[1]);
+    rec_CmdCall(cb, dlss_mv_call, &call, sizeof call);
+    kdlss.mv_frame = kdlss.cur.frame;
+    kdlss.mv_made++;
+    kdlss.ready = true;
+    memcpy(kdlss.ready_origin, kdlss.cur.origin, sizeof kdlss.ready_origin);
+    memcpy(kdlss.ready_size, kdlss.cur.size, sizeof kdlss.ready_size);
+    memcpy(kdlss.ready_jitter, kdlss.jitter, sizeof kdlss.ready_jitter);
+    kdlss.ready_depth = dv, kdlss.ready_depth_image = db->image, kdlss.ready_depth_format = db->format;
+    kdlss.ready_mv = mv->view, kdlss.ready_mv_image = mv->image;
+    // the objects' own motion, and the target the HUD will draw into
+    kdlo.tonemap = st.rt.color[0], kdlo.tonemap_frame = kdlss.cur.frame;
+    kdlss.ready_object = continuous && dlss_object_motion(db) ? kdlo.object[kdlss.cur.frame & 1].view : VK_NULL_HANDLE;
+    kdlss.ready_frame = kdlss.cur.frame;
+    kdlss.ready_color_id = st.rt.color[0]->debug_id;
+}
+
+typedef struct { uint32_t w, h, ow, oh; int q, flags; bool *success; } DlssCreateCall;
+static void dlss_create_call(VkCommandBuffer cb, const void *data) {
+    const DlssCreateCall *c = data;
+    const KflDlssApi *api = vk_dlss_bridge();
+    *c->success = api && api->create(cb, c->w, c->h, c->ow, c->oh, c->q, c->flags);
+    if (!*c->success)
+        LOG("[dlss] creating the DLSS feature (%ux%u -> %ux%u, mode %d) failed\n", c->w, c->h, c->ow, c->oh, c->q);
+}
+typedef struct { KflDlssImage color, depth, mv, bias, out; bool has_bias; float jx, jy; int reset; bool *success; } DlssEvalCall;
+static void dlss_eval_call(VkCommandBuffer cb, const void *data) {
+    const DlssEvalCall *c = data;
+    const KflDlssApi *api = vk_dlss_bridge();
+    static bool logged;
+    *c->success = api && api->evaluate(cb, &c->color, &c->depth, &c->mv, c->has_bias ? &c->bias : NULL, &c->out,
+                                      c->jx, c->jy, 1, 1, c->reset);
+    if (!*c->success && !logged) {
+        LOG("[dlss] DLSS evaluation failed\n");
+        logged = true;
+    }
+}
+
+typedef struct { VkImageView camera, object, scene_depth, color, before_hud, motion, bias, depth, light_current, light_previous; VkSampler sampler; unsigned set;
+                 VkDlssMergeParams params; } DlssMergeCall;
+static void dlss_merge_call(VkCommandBuffer cb, const void *data) {
+    const DlssMergeCall *c = data;
+    vk_dlss_merge_record(g_vk.dev, cb, &kdlo.merge, c->set, c->sampler, c->camera, c->object, c->scene_depth,
+                         c->color, c->before_hud, c->motion, c->bias, c->depth, c->light_current, c->light_previous, &c->params);
+}
+
+// The scene can occupy a smaller viewport than the tonemapped image. Match that input's pixel grid
+// for depth, motion and the HUD mask, with motion scaled into the input's pixel units.
+static bool dlss_merge(VkCommandBuffer cb, VkImageView color, uint32_t cw, uint32_t ch, bool hud) {
+    if (!kdlo.merge_tried) {
+        kdlo.merge_tried = true;
+        char diag[512] = "";
+        VkResult r = vk_dlss_merge_create(g_vk.dev, &kdlo.merge, diag, sizeof diag);
+        kdlo.merge_ok = r == VK_SUCCESS;
+        if (!kdlo.merge_ok) LOG("[dlss] motion merge pass failed (%d %s)\n", r, diag);
+    }
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!kdlo.merge_ok || !dlss_image(&kdlo.motion, cw, ch, VK_FORMAT_R16G16_SFLOAT, usage)
+        || !dlss_image(&kdlo.bias, cw, ch, VK_FORMAT_R8_UNORM, usage)
+        || !dlss_image(&kdlo.depth, cw, ch, VK_FORMAT_R32_SFLOAT, usage))
+        return false;
+    DlssMergeCall c = {
+        .camera = kdlss.ready_mv, .object = kdlss.ready_object ? kdlss.ready_object : kdlss.ready_mv,
+        .scene_depth = kdlss.ready_depth, .color = color, .before_hud = hud ? kdlo.before_hud.view : color,
+        .motion = kdlo.motion.view, .bias = kdlo.bias.view, .depth = kdlo.depth.view,
+        .sampler = vk_default_sampler(false), .set = (unsigned)kdlss.ready_frame,
+        .params = {.size = {cw, ch}, .max_difference = fmaxf(24.0f, 0.1f * kdlss.ready_size[1]),
+                   .object = kdlss.ready_object != VK_NULL_HANDLE, .hud = hud},
+    };
+    unsigned li = (unsigned)(kdlss.ready_frame & 1), lp = li ^ 1;
+    if (kdlss.light_frame[li] == kdlss.ready_frame && kdlss.light_bias[li].view) {
+        c.light_current = kdlss.light_bias[li].view;
+        c.params.light_flags |= 1;
+    }
+    if (kdlss.light_frame[lp] + 1 == kdlss.ready_frame && kdlss.light_bias[lp].view && !kdlss.reset) {
+        c.light_previous = kdlss.light_bias[lp].view;
+        c.params.light_flags |= 2;
+    }
+    memcpy(c.params.source_origin, kdlss.ready_origin, sizeof c.params.source_origin);
+    memcpy(c.params.source_size, kdlss.ready_size, sizeof c.params.source_size);
+    rec_CmdCall(cb, dlss_merge_call, &c, sizeof c);
+    kdlo.huds += hud;
+    return true;
+}
+
+// The window step: the game image (cw x ch of b, at the top left) upscaled to ow x oh by DLSS. The view, or 0 (FSR then).
+static VkImageView dlss_upscale(VkCommandBuffer cb, TexBackend *b, VkImageView color, uint32_t cw, uint32_t ch,
+                               uint32_t ow, uint32_t oh, uint64_t frame, uint64_t color_id, bool repeat) {
+    if (repeat) {
+        // backend_represent uses the next frame number for a redraw of the previous game image.
+        if (dlss_on() && kdlss.last_image == b->image && kdlss.last_color_id == color_id &&
+            kdlss.last_frame + 1 == frame && kdlss.last_cw == cw && kdlss.last_ch == ch &&
+            kdlss.last_ow == ow && kdlss.last_oh == oh && kdlss.out.view) {
+            kdlss.repeats++;
+            return kdlss.out.view;
+        }
+        return VK_NULL_HANDLE;
+    }
+
+    bool ready = kdlss.ready && kdlss.ready_frame == frame && kdlss.ready_color_id == color_id;
+    kdlss.ready = false;
+    if (!kdlss.last_image || kdlss.last_frame + 1 != frame) kdlss.reset = true;
+    kdlss.last_image = VK_NULL_HANDLE;  // A new game frame must never reuse the previous output.
+    if (!dlss_on() || !ready || !cw || !ch || ow < cw || oh < ch) {
+        kdlss.reset = true;
+        if (++kdlss.fallbacks % 300 == 1)
+            LOG("[dlss] %llu new frames without matching scene data (spatial scaling), %llu upscaled\n",
+                (unsigned long long)kdlss.fallbacks, (unsigned long long)kdlss.evaluated);
+        return VK_NULL_HANDLE;
+    }
+    if (!dlss_image(&kdlss.out, ow, oh, VK_FORMAT_R8G8B8A8_UNORM,
+                    // NGX clears the output when resetting its reconstruction history.
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return VK_NULL_HANDLE;
+    // the setting's mode; with LARECOMP_DLSS=1 (the Resolution setting's size) the mode nearest to the ratio
+    double ratio = fmin((double)cw / ow, (double)ch / oh);
+    int q = ratio >= 0.99 ? KFL_DLSS_DLAA : ratio >= 0.62 ? KFL_DLSS_QUALITY : ratio >= 0.55 ? KFL_DLSS_BALANCED
+          : ratio >= 0.45 ? KFL_DLSS_PERFORMANCE : KFL_DLSS_ULTRA_PERFORMANCE;
+    if (g_dlss_render_scale > 0) {
+        static const int from_setting[N_DLSS_MODES] = {KFL_DLSS_QUALITY, KFL_DLSS_BALANCED, KFL_DLSS_PERFORMANCE,
+                                                        KFL_DLSS_ULTRA_PERFORMANCE, KFL_DLSS_DLAA};
+        if (g_settings.dlss_mode >= 0 && g_settings.dlss_mode < N_DLSS_MODES) q = from_setting[g_settings.dlss_mode];
+    }
+    bool created = kdlss.feat_w == cw && kdlss.feat_h == ch && kdlss.feat_ow == ow && kdlss.feat_oh == oh && kdlss.feat_q == q;
+    if (!created) {
+        if (kdlss.feat_seq && kdlss.feat_seq < vk_pending_seq()) vk_wait_seq(kdlss.feat_seq);
+        kdlss.feat_ok = false;
+        DlssCreateCall c = {cw, ch, ow, oh, q, KFL_DLSS_MV_LOW_RES, &kdlss.feat_ok};
+        rec_CmdCall(cb, dlss_create_call, &c, sizeof c);
+        rec_drain_commands();
+        kdlss.feat_seq = vk_pending_seq();
+        kdlss.feat_w = cw, kdlss.feat_h = ch, kdlss.feat_ow = ow, kdlss.feat_oh = oh, kdlss.feat_q = q;
+        kdlss.reset = true;
+        if (kdlss.feat_ok)
+            LOG("[dlss] %ux%u -> %ux%u, mode %s\n", cw, ch, ow, oh, q == KFL_DLSS_DLAA ? "DLAA" : q == KFL_DLSS_QUALITY ? "Quality"
+                : q == KFL_DLSS_BALANCED ? "Balanced" : q == KFL_DLSS_PERFORMANCE ? "Performance" : "Ultra Performance");
+    }
+    if (!kdlss.feat_ok) return VK_NULL_HANDLE;
+    static float sign = 0;
+    if (!sign) { const char *e = getenv("LARECOMP_DLSS_JITTER_SIGN"); sign = e && atoi(e) < 0 ? -1.0f : 1.0f; }
+    VkFormat cf = b->format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM
+                : b->format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : b->format;
+    bool success = false;
+    DlssEvalCall e = {
+        .color = {b->image, color, cf, cw, ch},
+        .depth = {kdlss.ready_depth_image, kdlss.ready_depth, kdlss.ready_depth_format, cw, ch},
+        .mv = {kdlss.ready_mv_image, kdlss.ready_mv, VK_FORMAT_R16G16_SFLOAT, cw, ch},
+        .out = {kdlss.out.image, kdlss.out.view, VK_FORMAT_R8G8B8A8_UNORM, ow, oh},
+        .jx = sign * kdlss.ready_jitter[0] * cw / kdlss.ready_size[0],
+        .jy = sign * kdlss.ready_jitter[1] * ch / kdlss.ready_size[1],
+        .reset = kdlss.reset, .success = &success,
+    };
+    vk_full_barrier(cb);
+    bool remap = fabsf(kdlss.ready_origin[0]) > 0.01f || fabsf(kdlss.ready_origin[1]) > 0.01f ||
+                 fabsf(kdlss.ready_size[0] - cw) > 0.01f || fabsf(kdlss.ready_size[1] - ch) > 0.01f;
+    bool hud = kdlo.hud_frame == frame && kdlo.hud_source == b->image && kdlo.before_hud.view
+            && kdlo.before_hud.w >= cw && kdlo.before_hud.h >= ch;
+    unsigned li = (unsigned)(kdlss.ready_frame & 1), lp = li ^ 1;
+    bool light = (kdlss.light_frame[li] == kdlss.ready_frame && kdlss.light_bias[li].view) ||
+                 (!kdlss.reset && kdlss.light_frame[lp] + 1 == kdlss.ready_frame && kdlss.light_bias[lp].view);
+    // Lighting changes need reconstruction bias even when no HUD was drawn or
+    // object moved. A previous-only light mask also marks an extinguished light.
+    if (remap || hud || kdlss.ready_object || light) {
+        if (!dlss_merge(cb, color, cw, ch, hud)) {
+            kdlss.reset = true;
+            return VK_NULL_HANDLE;
+        }
+        e.mv = (KflDlssImage){kdlo.motion.image, kdlo.motion.view, VK_FORMAT_R16G16_SFLOAT, cw, ch};
+        if (remap) e.depth = (KflDlssImage){kdlo.depth.image, kdlo.depth.view, VK_FORMAT_R32_SFLOAT, cw, ch};
+        e.bias = (KflDlssImage){kdlo.bias.image, kdlo.bias.view, VK_FORMAT_R8_UNORM, cw, ch};
+        e.has_bias = true;
+    }
+    rec_CmdCall(cb, dlss_eval_call, &e, sizeof e);
+    rec_drain_commands();  // recorder result only; the GPU remains asynchronous
+    kdlss.feat_seq = vk_pending_seq();
+    vk_full_barrier(cb);
+    kdlss.reset = !success;
+    if (!success) return VK_NULL_HANDLE;
+    kdlss.last_image = b->image, kdlss.last_frame = frame, kdlss.last_color_id = color_id;
+    kdlss.last_cw = cw, kdlss.last_ch = ch, kdlss.last_ow = ow, kdlss.last_oh = oh;
+    if (remap && kdlss.remaps++ == 0)
+        LOG("[dlss] mapped scene depth and motion from %.0fx%.0f to the %ux%u color input\n",
+            kdlss.ready_size[0], kdlss.ready_size[1], cw, ch);
+    if (++kdlss.evaluated == 1 || kdlss.evaluated % 300 == 0)
+        LOG("[dlss] %llu frames upscaled, %llu explicit repeats, %llu spatial fallbacks, %llu viewport remaps; "
+            "object draws paired %llu, unpaired %llu (moving %llu, still %llu); frames with the HUD masked %llu\n",
+            (unsigned long long)kdlss.evaluated, (unsigned long long)kdlss.repeats, (unsigned long long)kdlss.fallbacks,
+            (unsigned long long)kdlss.remaps, (unsigned long long)kdlo.pairs,
+            (unsigned long long)kdlo.unpaired, (unsigned long long)kdlo.dynamic_draws, (unsigned long long)kdlo.static_draws,
+            (unsigned long long)kdlo.huds);
+    return kdlss.out.view;
 }
 
 // The integer kind (rt_kind: 2 unsigned, 1 signed, 0 none) of the format a texture entry is viewed as: sampled through
@@ -3197,11 +4646,8 @@ static int entry_int_kind(const NvnTexEntry *e) {
     return rt_kind(e->has_view && (e->view.setmask & 4) ? e->view.format : e->tex->format);
 }
 static int slot_int_kind(int stage, const ShaderTexture *t) {
-    int slot = ((int)t->handle_offset - 0x20) / 8;
-    uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
-    uint32_t tic = h & 0xFFFFF;
-    if (!h || !st.tpool || tic >= (uint32_t)st.tpool->count || t->shadow || t->is_image) return 0;
-    return entry_int_kind(&((NvnTexEntry *)st.tpool->entries)[tic]);
+    if (t->shadow || t->is_image) return 0;
+    return entry_int_kind(texture_entry_from_handle(shader_texture_handle(stage, t)));
 }
 
 // The storage view of the image an image slot (SUST) names: image handles follow the texture ones from 0x120
@@ -3273,7 +4719,7 @@ static void debug_save_depth(TexBackend *b, const char *path) {
     LOG("[vk] saved %s (%ux%u depth %.6f..%.6f)\n", path, b->width, b->height, lo, hi);
 }
 
-// (debug) LARECOMP_COPY_TRACE=<frame>: draws' attachments / sampled textures, copies and snapshots of that frame ("[ct]")
+// (debug) LARECOMP_COPY_TRACE=<frame>[,...] or hotkey (F8): log attachments, texture reads, copies and snapshots.
 static bool ct_on(void) {
     static const char *e = (const char *)1;
     if (e == (const char *)1) e = getenv("LARECOMP_COPY_TRACE");
@@ -3284,15 +4730,25 @@ static bool ct_on(void) {
     if (f == memo_f) return memo;
     memo_f = f;
     memo = false;
-    for (const char *p = e; *p;) {
-        if ((uint64_t)strtoll(p, (char **)&p, 10) == f) { memo = true; break; }
-        if (*p == ',') p++; else break;
+    if (!strcmp(e, "hotkey")) {
+        extern _Atomic bool g_copy_trace_request;
+        memo = atomic_exchange(&g_copy_trace_request, false);
+    } else {
+        for (const char *p = e; *p;) {
+            char *end;
+            uint64_t frame = strtoull(p, &end, 10);
+            if (end == p || (*end && *end != ',')) break;
+            if (frame == f) { memo = true; break; }
+            if (!*end) break;
+            p = end + 1;
+        }
     }
     if (memo) LOG("[ct] ===== frame %llu\n", (unsigned long long)f);
     return memo;
 }
-static void ct_draw(Prog *pr, const char *what) {
-    LOG("[ct] %s fs %016llx rt", what, (unsigned long long)g_cur_fs_hash);
+static void ct_draw(Prog *pr, const CmdRec *r, bool indexed) {
+    LOG("[ct] draw fs %016llx vs %016llx rt", (unsigned long long)g_cur_fs_hash,
+        (unsigned long long)shader_stage_hash(&st.program->stages[0]));
     for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) LOG(" c%d=%p/%#x", i, (void *)st.rt.color[i], st.rt.color[i]->format);
     if (st.rt.depth) LOG(" d=%p/%#x%s", (void *)st.rt.depth, st.rt.depth->format, st.ds[0] && st.ds[1] ? "W" : "");
     LOG(" cm %08x vp %.0f %.0f %.0f %.0f sc %d %d %d %d | tex", st.channel_mask, st.viewport[0][0], st.viewport[0][1], st.viewport[0][2],
@@ -3304,6 +4760,40 @@ static void ct_draw(Prog *pr, const char *what) {
             if (t) LOG(" %s%p/%#x", sg ? "" : "v:", (void *)t, t->format);
         }
     LOG("\n");
+    // Match NVN texture IDs and subresources between depth-writing draws and later fragment reads.
+    const NvnTexture *depth = st.rt.depth;
+    if (depth && st.ds[0] && st.ds[1]) {
+        const NvnTextureView *dv = st.rt.has_dview ? &st.rt.dview : NULL;
+        unsigned mip = dv && (dv->setmask & 1) ? dv->base_level : 0;
+        unsigned layer = dv && (dv->setmask & 2) ? dv->min_layer : 0;
+        unsigned instances = (unsigned)r->x[indexed ? 6 : 4];
+        LOG("[ct] depth-write id=%llu mip=%u layer=%u image=%ux%ux%u fmt=%#x colors=%u topology=%u indexed=%d count=%u "
+            "instances=%u restart=%d cull=%u front=%u geometry=%d discard=%d zrange=%.6f..%.6f bias=%d %g/%g/%g\n",
+            (unsigned long long)depth->debug_id, mip, layer, depth->width, depth->height, depth->depth, depth->format,
+            (unsigned)st.rt.ncolor, (unsigned)r->x[0], indexed, (unsigned)r->x[2], instances ? instances : 1,
+            st.prim_restart, (unsigned)st.poly[0], (unsigned)st.poly[1], pr->gi != NULL, pr->fi->uses_discard,
+            st.depth_range[0][0], st.depth_range[0][1], (st.poly[3] & 4) != 0, st.poly_offset[0], st.poly_offset[1],
+            st.poly_offset[2]);
+    }
+    for (int i = 0; i < pr->fi->ntex; i++) {
+        const ShaderTexture *slot = &pr->fi->tex[i];
+        uint64_t handle = shader_texture_handle(STAGE_FRAGMENT, slot);
+        const NvnTexEntry *entry = texture_entry_from_handle(handle);
+        const NvnTexture *tex = entry ? entry->tex : NULL;
+        if (!tex || slot->is_image || (!slot->shadow && !renderer_format_is_depth(tex->format))) continue;
+        unsigned tsc = (unsigned)(handle >> 20) & 0xFFF;
+        const NvnSamplerDesc *sampler = st.spool && tsc < (unsigned)st.spool->count
+            ? &((NvnSamplerDesc *)st.spool->entries)[tsc] : NULL;
+        const NvnTextureView *view = entry->has_view ? &entry->view : NULL;
+        unsigned mip = view && (view->setmask & 1) ? view->base_level : 0;
+        unsigned mips = view && (view->setmask & 1) ? view->num_levels : 0;
+        unsigned layer = view && (view->setmask & 2) ? view->min_layer : 0;
+        unsigned layers = view && (view->setmask & 2) ? view->num_layers : 0;
+        LOG("[ct] depth-read t%d id=%llu mip=%u+%u layer=%u+%u image=%ux%ux%u fmt=%#x type=%u shadow=%d compare=%u/%u\n",
+            i, (unsigned long long)tex->debug_id, mip, mips, layer, layers, tex->width, tex->height, tex->depth,
+            tex->format, (unsigned)slot->type, slot->shadow, sampler ? sampler->compare_mode : 0,
+            sampler ? sampler->compare_func : 0);
+    }
 }
 
 // ================================================================== copy elision (depth copies)
@@ -3521,29 +5011,31 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
     return (VkDescriptorBufferInfo){s.buf, s.off, size > max ? max : size};
 }
 
-// Lean constant blocks: the scale table (66 rows, 1 KB) and the driver constants (up to 2 KB) were zero-filled in
-// full and compared in full per stage and draw, although only a few rows / entries carry anything. These build and
-// compare only those (the scale table's rows 0..ntex and 65; the driver constants' storage buffer entries below the
+// Lean constant blocks: the scale table and the driver constants were zero-filled and compared in full per draw.
+// These compare only the populated rows (the scale table's rows 0..ntex and the two trailing rows, plus the
+// driver constants' storage buffer entries below the
 // size the shader reads) and write the same bytes as before. LARECOMP_VK_NO_CBUF_LEAN=1: the full blocks, as before.
 static int cbuf_lean_v = -1;
 static bool cbuf_lean(void) {
     if (cbuf_lean_v < 0) cbuf_lean_v = getenv("LARECOMP_VK_NO_CBUF_LEAN") == NULL;
     return cbuf_lean_v;
 }
-// The scale table of a graphics stage: rows 0..nt and 65 of rs are set, the rows between are zero (not read from rs).
-static VkSpan rscale_dedupe(int sg, const float rs[66][4], int nt) {
-    static struct { uint64_t seq; int nt; float r[66][4]; VkSpan span; } last[2];
+// The scale table of a graphics stage: rows 0..nt, then mirror width and RT strengths at the end.
+enum { RSCALE_ROWS = KIRBY_RT_LIMITS_ROW + 1 };
+static VkSpan rscale_dedupe(int sg, const float rs[RSCALE_ROWS][4], int nt) {
+    static struct { uint64_t seq; int nt; float r[RSCALE_ROWS][4]; VkSpan span; } last[2];
     uint64_t seq = vk_pending_seq();
-    size_t used = (size_t)(nt + 1) * 16;
-    if (last[sg].seq == seq && last[sg].nt == nt && !memcmp(last[sg].r, rs, used) && !memcmp(last[sg].r[65], rs[65], 16)) {
+    size_t used = (size_t)(nt + 1) * sizeof rs[0];
+    size_t tail = (RSCALE_ROWS - 65) * sizeof rs[0];
+    if (last[sg].seq == seq && last[sg].nt == nt && !memcmp(last[sg].r, rs, used) && !memcmp(last[sg].r[65], rs[65], tail)) {
         prof_cb_reused++;
         return last[sg].span;
     }
-    VkSpan s = vk_transient(66 * 16, 256);
+    VkSpan s = vk_transient(sizeof last[0].r, 256);
     memcpy(s.ptr, rs, used);
-    if (nt < 64) memset((uint8_t *)s.ptr + used, 0, (size_t)(64 - nt) * 16);
-    memcpy((uint8_t *)s.ptr + 65 * 16, rs[65], 16);
-    last[sg].seq = seq; last[sg].nt = nt; memcpy(last[sg].r, rs, used); memcpy(last[sg].r[65], rs[65], 16); last[sg].span = s;
+    if (nt < 64) memset((uint8_t *)s.ptr + used, 0, (size_t)(64 - nt) * sizeof rs[0]);
+    memcpy((uint8_t *)s.ptr + 65 * sizeof rs[0], rs[65], tail);
+    last[sg].seq = seq; last[sg].nt = nt; memcpy(last[sg].r, rs, used); memcpy(last[sg].r[65], rs[65], tail); last[sg].span = s;
     prof_cb_copied++;
     return s;
 }
@@ -3671,7 +5163,7 @@ static void rs_level_tick(void) {  // (a new level: every range is probed again 
 static void rs_log(RangeState *e, const char *what, bool cs_slot, uint64_t f) {  // (rare: a new range, a decision)
     static int n;
     bool out = (e->wclass & 1) && strncmp(what, "new", 3);  // (a GPU output's decision - BowWow's 1552-byte teeth / eyes: rare, always shown)
-    if (e->size >= 2040 || out ? n < 100000 : n++ < 200)  // (the small per-object ranges are many: capped)
+    if (n++ < (e->size >= 2040 || out ? 1000 : 200) || getenv("LARECOMP_LOG_BINDS"))
         LOG("[snap] %llx+%llu %s (%s bind, frame %llu)\n", (unsigned long long)e->addr, (unsigned long long)e->size, what, cs_slot ? "compute" : "draw", (unsigned long long)f);
 }
 // A copy lives until its entry remakes it (the original changed) or releases it (unused for 10 s): a half switch no
@@ -6197,8 +7689,9 @@ static int g_cs_n;  // (compute program table below)
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
-    memset(prog_tab, 0, sizeof prog_tab);
-    memset(pipe_tab, 0, sizeof pipe_tab);
+    rt_shadow_reset();
+    free(prog_tab); prog_tab=NULL; prog_tab_cap=prog_tab_n=0;
+    free(pipe_tab); pipe_tab=NULL; pipe_tab_cap=pipe_tab_n=0;
     key_gen++;  // (the key memo: the tables' answers are gone)
     ds_gen++;   // (set reuse: the heap import below is destroyed at once)
     g_cs_n = 0;
@@ -6289,17 +7782,16 @@ static void shadow_slot_check(int stage, const ShaderTexture *st_, int i, uint64
 
 static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo *out, float sc[2], uint32_t wh[2], float fr[2]) {
     ShaderTexture *st_ = &si->tex[i];
-    int slot = ((int)st_->handle_offset - 0x20) / 8;  // 64-bit handles from offset 0x20
-    uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
+    uint64_t h = shader_texture_handle(stage, st_);
     VkImageView view = VK_NULL_HANDLE;
     VkSampler smp = VK_NULL_HANDLE;
     uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
     sc[0] = sc[1] = 1;
     wh[0] = wh[1] = 0;
     fr[0] = fr[1] = 1;
-    NvnTexEntry *ent = NULL;  // (shadow slots: what the view came from)
-    if (h && st.tpool && tic < (uint32_t)st.tpool->count) {
-        NvnTexEntry *e = ent = &((NvnTexEntry *)st.tpool->entries)[tic];
+    NvnTexEntry *ent = texture_entry_from_handle(h);  // (shadow slots: what the view came from)
+    if (ent) {
+        NvnTexEntry *e = ent;
         if (g_interp_log) e = ent = (NvnTexEntry *)interp_texentry(stage, i, e, sizeof *e);  // (frame interpolation: the frame's entry)
         if (e->tex) {
             // Per-frame memo: ~2400 lookups per overworld frame recomputed the view (format / range math, cache
@@ -6355,6 +7847,8 @@ typedef struct SetCache { uint64_t seq; uint32_t view_gen, ds_gen; int n; VkDesc
 
 // dyn / ndyn: the set's dynamic offsets are appended at dyn[*ndyn] (binding order, as vkCmdBindDescriptorSets takes
 // them); NULL for programs without dynamic buffers (compute).
+static const float rt_strength_levels[N_RT_STRENGTHS] = {0.30f, 0.65f, 1.0f};
+
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[RECOLOUR_TINT_FLOATS], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, uint32_t *ndyn) {
@@ -6365,11 +7859,24 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
     int n = 0, nd = 0;
     int sg = stage == 1 ? 1 : 0;
     bool lean = cbuf_lean();
-    float rs[66][4];  // ([65]: mirror mode, renderer.m) (lean: only rows 0, 1..ntex and 65 are set and read)
+    float rs[RSCALE_ROWS][4];
     if (!lean) memset(rs, 0, sizeof rs);
     rs[0][0] = rs[0][1] = 1; rs[0][2] = rs[0][3] = 0;
     if (rscale_row0) memcpy(rs[0], rscale_row0, 16);
     rs[65][0] = g_mirror_w; rs[65][1] = rs[65][2] = rs[65][3] = 0;
+    memset(rs[KIRBY_RT_STRENGTH_ROW], 0, sizeof rs[0]);
+    memset(rs[KIRBY_RT_LIMITS_ROW], 0, sizeof rs[0]);
+    if (stage == STAGE_FRAGMENT && p->fkey.soft_shadow_receiver) {
+        rs[KIRBY_RT_STRENGTH_ROW][0] = rt_strength_levels[g_settings.rt_shadow_strength];
+        rs[KIRBY_RT_STRENGTH_ROW][1] = rt_strength_levels[g_settings.rt_soft_shadow_strength];
+        rs[KIRBY_RT_STRENGTH_ROW][2] = rt_strength_levels[g_settings.rt_indirect_strength];
+        rs[KIRBY_RT_STRENGTH_ROW][3] = rt_strength_levels[g_settings.rt_reflection_strength];
+        static const float budgets[N_RT_LIGHT_BUDGETS] = {4, 8, 16, 128};
+        static const float peaks[N_RT_LIGHT_PEAKS] = {1, 2, 4, 0};
+        rs[KIRBY_RT_LIMITS_ROW][0] = budgets[g_settings.rt_light_budget];
+        rs[KIRBY_RT_LIMITS_ROW][1] = 1 + 2 * g_settings.rt_light_shadow_quality;
+        rs[KIRBY_RT_LIMITS_ROW][2] = peaks[g_settings.rt_light_peak];
+    }
     for (int i = 0; i < p->nbinds; i++) {
         VkBindingInfo *b = &p->binds[i];
         if (b->set != set) continue;
@@ -6395,6 +7902,41 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
             w[n].pImageInfo = &ii[n];  // (never null: dispatch_compute skips a dispatch whose image is missing)
         } else if (is_ubo(b->type) && b->binding < 17) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            w[n].pBufferInfo = &bi[n];
+        } else if (stage == STAGE_FRAGMENT && b->binding == KIRBY_RT_EMITTER_BUFFER &&
+                   (p->fkey.rt_capture_emission || (p->fkey.rt_lighting_flags & KIRBY_RT_LOCAL_LIGHTS))) {
+            if (p->fkey.rt_capture_emission) {
+                bi[n] = (VkDescriptorBufferInfo){kirby_rt.emitter_write->buffer.buffer, 0, VK_WHOLE_SIZE};
+            } else {
+                bi[n] = (VkDescriptorBufferInfo){kirby_rt.emitter_write->lights.buffer, 0,
+                                               KIRBY_RT_EMITTERS * sizeof(KirbyLocalLight)};
+            }
+            w[n].pBufferInfo = &bi[n];
+        } else if (stage == STAGE_FRAGMENT && b->binding == KIRBY_RT_EMITTER_PARAMS &&
+                   (p->fkey.rt_capture_emission || (p->fkey.rt_lighting_flags & KIRBY_RT_LOCAL_LIGHTS))) {
+            KirbyEmitterParams params = {0};
+            if (p->fkey.rt_capture_emission) {
+                KirbyEmitterSlot *slot = kirby_rt.emitter_write;
+                params.viewport[0] = ss.vp.x;
+                params.viewport[1] = ss.vp.y + ss.vp.height;
+                params.viewport[2] = 1.0f / ss.vp.width;
+                params.viewport[3] = -1.0f / ss.vp.height;
+                slot->family[slot->count] = g_cur_fs_hash ? g_cur_fs_hash : 1;
+                params.options[0] = (float)slot->count++;
+                params.options[1] = st.blend[0][1] == 5;
+                params.options[2] = st.blend[0][2] == 2 ? 0.16f : 1.12f;
+                params.options[3] = p->vkey.flip_y + 2 * p->vkey.depth_minus_one;
+                memcpy(params.clip_to_world, slot->clip_to_world, sizeof params.clip_to_world);
+                if (kirby_rt.emitter_jittered) {
+                    params.jitter[0] = kdlss.jitter[0];
+                    params.jitter[1] = kdlss.jitter[1];
+                }
+                slot->seq = vk_pending_seq();
+            } else {
+                params.options[0] = (float)kirby_rt.emitter_write->count;
+                params.options[1] = rt_strength_levels[g_settings.rt_local_light_strength];
+            }
+            bi[n] = ubo_span(vk_transient_copy(&params, sizeof params, g_vk.props.limits.minUniformBufferOffsetAlignment), sizeof params);
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
             bi[n] = b->binding != GFAST_BUFFER_INDEX ? gmem_info()
@@ -7448,7 +8990,86 @@ static void prep_check(const PipeKey *k, uint64_t vh, uint64_t fh, const ShaderR
 
 extern uint64_t renderer_exec_frame(void);
 
-static void draw_(CmdRec *r, bool indexed);
+static void draw_(CmdRec *r, bool indexed, bool allow_capture);
+
+typedef struct {
+    VkDescriptorSet set;
+    VkDescriptorBufferInfo moments, lights, families;
+    unsigned count;
+    uint32_t frame;
+    float dt;
+    bool stabilize;
+} RtLightResolveCall;
+static void rt_light_resolve_call(VkCommandBuffer command, const void *data) {
+    const RtLightResolveCall *call = data;
+    vk_rt_light_resolve_record_frame(g_vk.dev, command, &kirby_rt.light_resolve, call->set,
+        call->moments,call->lights,call->families,call->count,call->frame,call->dt,call->stabilize);
+}
+
+static void rt_local_composite_before(const Prog *program) {
+    if (local_replay.replaying || !local_replay.ready || local_replay.frame != renderer_exec_frame() ||
+        !rt_local_enabled() || st.rt.depth || !st.rt.ncolor || !st.rt.color[0] ||
+        st.rt.color[0]->debug_id == kirby_rt.emitter_color) return;
+    KirbyEmitterSlot *slot = kirby_rt.emitter_write;
+    if (!slot || slot->frame != renderer_exec_frame() || !slot->count || !slot->set) return;
+    bool reads_scene = false;
+    for (int i = 0; i < program->fi->ntex; ++i) {
+        const NvnTexture *texture = shader_texture_object(STAGE_FRAGMENT, &program->fi->tex[i]);
+        if (texture && texture->debug_id == kirby_rt.emitter_color) reads_scene = true;
+    }
+    if (!reads_scene) return;
+    local_replay.ready = false;
+    vk_end_pass();
+    VkCommandBuffer command = vk_cmd();
+    uint64_t fire_now=plat_now_ns();
+    float fire_dt=kirby_rt.fire_frame_ns ? (float)((fire_now-kirby_rt.fire_frame_ns)/1e9) : 1.0f/60;
+    kirby_rt.fire_frame_ns=fire_now;
+    VkDescriptorBufferInfo families=ubo_span(vk_transient_copy(slot->family,sizeof slot->family,
+        g_vk.props.limits.minStorageBufferOffsetAlignment),sizeof slot->family);
+    RtLightResolveCall call = {slot->set,{slot->buffer.buffer,0,VK_WHOLE_SIZE},
+                              {slot->lights.buffer,0,VK_WHOLE_SIZE},families,slot->count,
+                              (uint32_t)slot->frame,fire_dt,g_settings.rt_fire_stability};
+    gp_mark(command,"rt-lights: resolve (%u effect draws)",slot->count);
+    rec_CmdCall(command, rt_light_resolve_call, &call, sizeof call);
+    slot->seq = vk_pending_seq();
+    slot->resolved_frame = slot->frame;
+    ExecState saved = st;
+    st = local_replay.state;
+    st.rt_dirty = true;
+    local_replay.reactive_view = VK_NULL_HANDLE;
+    if (dlss_on() && st.rt.color[0] && st.rt.color[0]->backend) {
+        TexBackend *target = st.rt.color[0]->backend;
+        unsigned index = (unsigned)(local_replay.frame & 1);
+        DlssImage *mask = &kdlss.light_bias[index];
+        if (dlss_image(mask, target->width, target->height, VK_FORMAT_R16_SFLOAT,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            VkClearColorValue zero = {0};
+            VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+            vk_full_barrier(command);
+            rec_CmdClearColorImage(command,mask->image,VK_IMAGE_LAYOUT_GENERAL,&zero,1,&range);
+            local_replay.reactive_view = mask->view;
+            kdlss.light_frame[index] = local_replay.frame;
+        }
+    }
+    st.channel_mask = local_replay.reactive_view ? 0x17 : 7; // RGB, plus the reconstruction mask; preserve scene alpha.
+    st.color_state[0] = 1;
+    const uint8_t additive[8] = {0, 2, 2, 1, 2, 1, 1, 0};
+    memcpy(st.blend[0], additive, sizeof additive);
+    local_replay.replaying = true;
+    ss_forget();
+    draw_(&local_replay.draw, false, false);
+    vk_end_pass();
+    local_replay.replaying = false;
+    st = saved;
+    st.rt_dirty = true;
+    ss_forget();
+    if (!kirby_rt.emitter_logged || ct_on()) {
+        LOG("[rt-lights] Current-frame HDR lighting: %u effect draws, no history, frame %llu\n",
+            slot->count, (unsigned long long)slot->frame);
+        kirby_rt.emitter_logged = true;
+    }
+}
+
 static void draw(CmdRec *r, bool indexed) {
     {   // Shadows Off (output_scale_shadow_off): nothing is drawn into the game's shadow map
         NvnTexture *d = st.rt.depth;
@@ -7456,11 +9077,11 @@ static void draw(CmdRec *r, bool indexed) {
             output_scale_is_shadow_map(d->target, d->samples, d->width, d->height, d->format, (d->flags & 8) != 0)) return;
     }
     PROF_T0();
-    draw_(r, indexed);
+    draw_(r, indexed, true);
     PROF_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
-static void draw_(CmdRec *r, bool indexed) {
+static void draw_(CmdRec *r, bool indexed, bool allow_capture) {
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { SKIP(SK_NO_PROGRAM); return; }
     ShaderKey vkey = {0}, fkey = {0};
@@ -7480,6 +9101,32 @@ static void draw_(CmdRec *r, bool indexed) {
         if (fkey.tex_uint || fkey.tex_sint) pr = get_program(st.program, &vkey, &fkey);
     }
     if (!pr || atomic_load(&pr->state) != 1) { SKIP(!pr ? SK_NO_STAGES : atomic_load(&pr->state) == 2 ? SK_PROG_FAILED : SK_PROG_BUILDING); return; }
+    rt_local_composite_before(pr);
+    KirbyShadowSlot *rt_slot = NULL;  // (ray-traced shadows: this draw's clip positions are captured into it)
+    int rt_skip = allow_capture ? rt_shadow_caster(r, indexed, pr) : -1;
+    if (rt_skip == 0) {
+        vkey.capture_clip_position = true;
+        Prog *variant = get_program(st.program, &vkey, &fkey);
+        if (!variant || atomic_load(&variant->state) != 1) rt_skip = RT_SKIP_BUILDING;
+        else if (!(rt_slot = rt_shadow_for_caster())) rt_skip = RT_SKIP_BUSY;
+        if (rt_slot) pr = variant;
+        else vkey.capture_clip_position = false;
+    }
+    if (rt_skip > 0) rt_shadow_count(rt_skip, VK_RT_CASTER_NONE);
+    // (DLSS: a G-buffer draw's corners are captured for the objects' own motion, through the same capture variant)
+    bool dlss_capture = false;
+    uint64_t dlss_key = 0;
+    uint32_t dlss_occ = 0;
+    if (!rt_slot && allow_capture && g_vk.dlss && g_vk.xfb && dlss_object_draw(r, indexed, pr)
+        && dlss_object_dynamic(r, indexed, &dlss_key, &dlss_occ)) {
+        vkey.capture_clip_position = true;
+        Prog *variant = get_program(st.program, &vkey, &fkey);
+        if (variant && atomic_load(&variant->state) == 1 && dlss_object_capture()) {
+            pr = variant, dlss_capture = true;
+        } else {
+            vkey.capture_clip_position = false;
+        }
+    }
     g_mirror_w = 0;
     if (g_interp_log) {  // (frame interpolation, runtime/nvn/interp.c: the draw's identity across frames - renderer.m's key)
         static int kmask = -1;  // LARECOMP_INTERP_KEY=<mask> (renderer.m)
@@ -7517,8 +9164,77 @@ static void draw_(CmdRec *r, bool indexed) {
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
     }
+    if (g_vk.rt_shadows) rt_shadow_before_filter(pr);
+    KirbyShadowSlot *soft_slot = NULL;
+    uint8_t effects = local_replay.replaying ?
+        KIRBY_RT_LOCAL_LIGHTS | KIRBY_RT_LOCAL_ONLY | (rt_receiver_effects() & (KIRBY_RT_INDIRECT | KIRBY_RT_REFLECTIONS)) :
+        rt_receiver_effects();
+    // The deferred ray passes sample the G-buffer, shadow map and probe as floating-point textures.
+    const uint64_t lighting_samples = (1ull << 0) | (1ull << 1) | (1ull << 2) | (1ull << 5) | (1ull << 8) | (1ull << 10);
+    if ((fkey.tex_uint | fkey.tex_sint) & lighting_samples) effects &= KIRBY_RT_SHADOWS;
+    unsigned soft_receiver = local_replay.replaying ? KIRBY_RT_DEFERRED_RECEIVER :
+        allow_capture && !rt_slot && !dlss_capture ? rt_scene_receiver(pr, effects) : 0;
+    if (soft_receiver) {
+        if (!local_replay.replaying && soft_receiver == KIRBY_RT_DEFERRED_RECEIVER &&
+            !((fkey.tex_uint | fkey.tex_sint) & lighting_samples) && rt_local_begin()) rt_local_save(r, indexed, pr);
+        fkey.soft_shadow_receiver = (uint8_t)soft_receiver;
+        fkey.rt_lighting_flags = soft_receiver == KIRBY_RT_DEFERRED_RECEIVER ? effects : effects & KIRBY_RT_SHADOWS;
+        Prog *variant = get_program(st.program, &vkey, &fkey);
+        if (variant && atomic_load(&variant->state) == 1) {
+            // Confirm the recorder updated the TLAS descriptor before binding it for secondary rays.
+            if (!kirby_rt.soft_sync) {
+                rec_drain_commands();
+                kirby_rt.soft_sync = true;
+            }
+            if (kirby_rt.soft_slot->traced) {
+                pr = variant;
+                soft_slot = kirby_rt.soft_slot;
+            }
+        }
+        if (!soft_slot) {
+            if (local_replay.replaying) return;
+            fkey.soft_shadow_receiver = 0;
+            fkey.rt_lighting_flags = 0;
+        }
+    }
+    if (allow_capture && !rt_slot && !dlss_capture && !soft_slot && !fkey.rt_kind[0] && rt_local_emitter_draw(pr)) {
+        fkey.rt_capture_emission = true;
+        // These exact Kirby 1.0.0 particle programs use a0 as the centered quad
+        // corner. Derive each particle's source from that geometry, independent
+        // of animated bright texels; unsupported programs keep their old path.
+        if (g_settings.rt_fire_stability && !vkey.attr_kind[0] && (pr->vi->attr_mask & 1u)) {
+            static const uint64_t particle_programs[][2] = {
+                {UINT64_C(0x42cf601bb0271538), UINT64_C(0x5c8d7a8e7beae3d9)},
+                {UINT64_C(0x717b9dcd5f8762e7), UINT64_C(0xd422f5eb0db7edf3)},
+            };
+            uint32_t free_slots = ~(pr->vi->out_mask | pr->fi->attr_mask) & 0xffffu;
+            if (free_slots) {
+                uint64_t vs = shader_stage_hash(&st.program->stages[0]);
+                uint64_t fs = shader_stage_hash(&st.program->stages[1]);
+                for (unsigned i = 0; i < sizeof particle_programs / sizeof particle_programs[0]; ++i) {
+                    if (vs != particle_programs[i][0] || fs != particle_programs[i][1]) continue;
+                    unsigned slot = 0;
+                    while (!(free_slots & (1u << slot))) ++slot;
+                    vkey.rt_emitter_center = fkey.rt_emitter_center = (uint16_t)(((i + 1) << 8) | (slot + 1));
+                    break;
+                }
+            }
+        }
+        Prog *variant = get_program(st.program, &vkey, &fkey);
+        if (variant && atomic_load(&variant->state) == 1 && rt_local_reserve()) pr = variant;
+        else { fkey.rt_capture_emission = false; vkey.rt_emitter_center = fkey.rt_emitter_center = 0; }
+        if (ct_on()) LOG("[rt-lights] emitter %016llx blend %u/%u: %s\n", (unsigned long long)g_cur_fs_hash,
+                         st.blend[0][1], st.blend[0][2], fkey.rt_capture_emission ? "capture" : "warming up");
+    }
+    bool dlss_jitter = false;  // (NVIDIA DLSS: this draw's viewport moved by the frame's jitter)
+    if (dlss_on() && !local_replay.replaying) {
+        dlss_jitter = dlss_scene_draw(r);
+        dlss_hud_draw();
+        dlss_before_draw();
+    }
+    if (fkey.rt_capture_emission) kirby_rt.emitter_jittered = dlss_jitter;
     if (g_debug_frame) debug_draw(pr, r, indexed);
-    if (ct_on()) ct_draw(pr, "draw");
+    if (ct_on()) ct_draw(pr, r, indexed);
     alias_draw_check();
     resolve_feedback(pr);
     snap_reason = "draw-depthwrite";
@@ -7565,9 +9281,7 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
-        uint32_t pslot = (uint32_t)(ph ^ (ph >> 29)) & (PIPE_TAB - 1);
-        while (pipe_tab[pslot].key && pipe_tab[pslot].key != ph) pslot = (pslot + 1) & (PIPE_TAB - 1);
-        pp = pipe_tab[pslot].pipe;
+        pp = prep_get(pipe_tab,pipe_tab_cap,ph);
         if (!pp) {
             if (shader_rec_recording() && !pr->gi && !pr->vs_only) {  // (variant records: vertex + fragment programs only)
                 ShaderRec rec;
@@ -7588,10 +9302,10 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
                 pp = calloc(1, sizeof *pp);
                 pp->k = k;
-                run_job(build_pipeline, pp);
+        if (rt_slot || soft_slot || fkey.rt_capture_emission) build_pipeline(pp);  // the baseline draw remains available
+                else run_job(build_pipeline, pp);
             }
-            pipe_tab[pslot].key = ph;
-            pipe_tab[pslot].pipe = pp;
+            prep_put(&pipe_tab,&pipe_tab_cap,&pipe_tab_n,ph,pp);
         }
         if (pm) {
             pm->gen = key_gen; pm->ncolor = pass_ncolor; pm->samples = pass_samples; pm->depth = pass_depth; pm->stencil = pass_stencil;
@@ -7607,6 +9321,11 @@ static void draw_(CmdRec *r, bool indexed) {
     {   // a pipeline still building: the draw is skipped (as on Metal), unless the recorder waits for it at the bind
         // (LARECOMP_VK_RECORDER_WAIT_PIPES=1, record.c: pipe_resolve); one that failed is always skipped
         int ps = atomic_load(&pp->state);
+        if (rt_slot && ps != 1) { rt_shadow_count(RT_SKIP_BUILDING, VK_RT_CASTER_NONE); draw_(r, indexed, false); return; }
+    if ((dlss_capture || soft_slot || fkey.rt_capture_emission) && ps != 1) {
+        if (!local_replay.replaying) draw_(r, indexed, false);
+        return;
+    }
         if (ps == 2) { SKIP(SK_PIPE_FAILED); return; }
         if (ps != 1 && !rec_wait_pipes()) { SKIP(SK_PIPE_BUILDING); return; }
     }
@@ -7670,6 +9389,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (ss_need(SS_TOPO, ss.topo == tp)) { ss.topo = tp; rec_CmdSetPrimitiveTopology(cb, tp); }
     VkBool32 pre = st.prim_restart && native && (mode == 3 || mode == 5);
     if (ss_need(SS_PRE, ss.pre == pre)) { ss.pre = pre; rec_CmdSetPrimitiveRestartEnable(cb, pre); }
+    float rt_bias[3];  // (the draw's depth bias as set: slope, constant, clamp - ray-traced shadows apply it to hits)
+    bool rt_bias_on;
     {
         float f[3] = {0, 0, 0};
         static int off = -1;
@@ -7682,6 +9403,8 @@ static void draw_(CmdRec *r, bool indexed) {
         if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
         if (ss_need(SS_DBE, ss.dbe == (VkBool32)on)) { ss.dbe = on; rec_CmdSetDepthBiasEnable(cb, on); }
         if (ss_need(SS_DB, !memcmp(ss.db, f, sizeof f))) { memcpy(ss.db, f, sizeof f); rec_CmdSetDepthBias(cb, f[1], f[2], f[0]); }
+        rt_bias[0] = f[0], rt_bias[1] = f[1], rt_bias[2] = f[2];
+        rt_bias_on = on;
     }
 
     // ---- textures first (their scales feed the widescreen decision and the rscale table), then the viewport
@@ -7783,6 +9506,11 @@ static void draw_(CmdRec *r, bool indexed) {
         if (k > 1.0f) { vx -= vw * (k - 1) / 2; vw *= k; }
         float vy = vp[1] * vp_sy + vp_oy, vh = vp[3] * vp_sy;
         if (hud_u && hud_ky > 1) { vy -= vh * (hud_ky - 1) / 2; vh *= hud_ky; }
+        if (g_vk.dlss && st.rt.ncolor == 6 && st.rt.depth == kdlss.cur.depth) {  // (the G-buffer viewport: the motion vectors')
+            kdlss.cur.origin[0] = vx, kdlss.cur.origin[1] = vy, kdlss.cur.size[0] = vw, kdlss.cur.size[1] = vh;
+            kdlss.cur.flip_y = vkey.flip_y;
+        }
+        if (dlss_jitter) vx += kdlss.jitter[0], vy += kdlss.jitter[1];
         set_viewport(vx, vy, vw, vh, zn, zf);
         if (g_debug_frame) {
             VkRect2D sr = scissor_rect();
@@ -7807,6 +9535,18 @@ static void draw_(CmdRec *r, bool indexed) {
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, ndyn, ndyn ? dyn : NULL);
+    if (soft_slot) {
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, KIRBY_SOFT_SHADOW_SET,
+                                 1, &soft_slot->set, 0, NULL);
+        soft_slot->seq = vk_pending_seq();
+        unsigned features = fkey.rt_lighting_flags;
+        if ((features & ~kirby_rt.logged_effects) || ct_on())
+            LOG("[rt-lighting] Frame %llu, receiver %016llx: soft shadows %s, indirect lighting %s, reflections %s\n",
+                (unsigned long long)kirby_rt.soft_frame, (unsigned long long)g_cur_fs_hash,
+                features & KIRBY_RT_SOFT_SHADOW ? "on" : "off",
+                features & KIRBY_RT_INDIRECT ? "on" : "off", features & KIRBY_RT_REFLECTIONS ? "on" : "off");
+        kirby_rt.logged_effects |= features;
+    }
     if (pr->gi) {  // (set 3, the geometry stage's resources: no dynamic buffers, mark_dynamic)
         VkDescriptorSet gset = stage_set(pr, pr->set_layout[3], 3, 2, pr->gi, NULL, NULL, 0, 0, 0, NULL, NULL, NULL);
         rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 3, 1, &gset, 0, NULL);
@@ -7942,10 +9682,32 @@ static void draw_(CmdRec *r, bool indexed) {
     bool run_gold[MAX_RUNS];
     int nruns = 0;
     if (!nruns) { run_at[0] = 0; run_n[0] = inst; nruns = 1; run_gold[0] = false; }
+    // (ray-traced shadows: the rasterizer's facing rules - the viewport's height is negative, set_viewport)
+    VkRtCasterGroup rt_group = rt_slot ? vk_rt_caster_group(cm, ff, true) : VK_RT_CASTER_NONE;
+    bool rt_captured = false;
     for (int ri = 0; ri < nruns; ri++) {
+        VkDeviceSize capture_offset, capture_size;
+        bool capture = rt_slot && native && rt_group != VK_RT_CASTER_NONE
+                    && rt_shadow_reserve(rt_slot, rt_group, use_index ? icount : count, run_n[ri], rt_bias_on ? rt_bias : NULL,
+                                         &capture_offset, &capture_size);
+        rt_captured |= capture;
+        // (DLSS: a G-buffer draw's corners, for the objects' own motion)
+        VkRtCapture *dlss_into = !capture && dlss_capture && native
+            ? dlss_object_reserve(dlss_key, dlss_occ, use_index ? icount : count, run_n[ri], &capture_offset, &capture_size) : NULL;
+        const VkRtCaptureDevice *feedback = capture ? &kirby_rt.capture : dlss_into ? &kdlo.dev : NULL;
+        if (feedback) {
+            RtFeedbackCall on = {feedback, capture ? rt_slot->capture.buffer : dlss_into->buffer, capture_offset, capture_size, true};
+            rec_CmdCall(cb, rt_feedback_call, &on, sizeof on);
+        }
         if (!use_index) rec_CmdDraw(cb, count, run_n[ri], first, base_inst + run_at[ri]);
         else rec_CmdDrawIndexed(cb, icount, run_n[ri], 0, base_vertex, base_inst + run_at[ri]);
+        if (feedback) {
+            RtFeedbackCall off = {.dev = feedback, .begin = false};
+            rec_CmdCall(cb, rt_feedback_call, &off, sizeof off);
+            if (capture) rt_slot->seq = vk_pending_seq();
+        }
     }
+    if (rt_slot) rt_shadow_count(rt_captured ? 0 : rt_group == VK_RT_CASTER_NONE ? RT_SKIP_CULLED : RT_SKIP_FULL, rt_group);
     stat_draws++;
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {
@@ -8803,21 +10565,33 @@ static bool depth_upsample_draw(VkCommandBuffer cb, TexBackend *s, TexBackend *d
 // rcas_present: the present draws the upscaled image 1:1 (no crop), so FSR's sharpen can run in it (*rcas_done false):
 // one pass and one full-window image less (LARECOMP_VK_RCAS_PASS=1: the separate pass anyway).
 static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, float fy, double ow_d, double oh_d, bool *upscaled,
-                                bool rcas_present, bool *rcas_done) {
+                                bool rcas_present, bool *rcas_done, uint64_t frame, uint64_t color_id, bool repeat) {
     VkImageView v = raw_view(b);
     bool smaa = g_settings.antialias == AA_SMAA;
     uint32_t ow = (uint32_t)lround(ow_d), oh = (uint32_t)lround(oh_d);
     if (ow > 16384) ow = 16384;
     if (oh > 16384) oh = 16384;
     uint32_t cw = (uint32_t)lroundf(b->width * fx), ch = (uint32_t)lroundf(b->height * fy);  // (the contents' size)
-    bool fsr = g_settings.upscaler == UPSCALE_FSR1 && (ow > cw + 1 || oh > ch + 1);  // (an upscale only)
+    // (an upscale only; the DLSS setting's frames DLSS doesn't upscale - it can't run here, a frame without the scene's
+    // motion: FSR 1)
+    bool fsr = (g_settings.upscaler == UPSCALE_FSR1 || g_settings.upscaler == UPSCALE_DLSS) && (ow > cw + 1 || oh > ch + 1);
     *upscaled = fsr;
     static int rcas_pass = -1;
     if (rcas_pass < 0) rcas_pass = getenv("LARECOMP_VK_RCAS_PASS") && atoi(getenv("LARECOMP_VK_RCAS_PASS"));
     *rcas_done = !(fsr && rcas_present && !rcas_pass);
-    if (!smaa && !fsr) return v;
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
+    if (!dlss_on()) kdlss.reset = true, kdlss.last_image = VK_NULL_HANDLE;
+    if (dlss_on() && !vk_ip_mid && (kdlss.ready || kdlss.evaluated)) {
+        vk_frame_suspend();
+        VkImageView d = dlss_upscale(cb, b, v, cw, ch, ow, oh, frame, color_id, repeat);
+        vk_frame_resume();
+        if (d) {
+            *upscaled = true, *rcas_done = true;
+            return d;
+        }
+    }
+    if (!smaa && !fsr) return v;
     vk_frame_suspend();
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
         float w = (float)b->width, h = (float)b->height;
@@ -8872,7 +10646,8 @@ VkImageView g_vk_scene_view;
 float g_vk_scene_uv[4];
 
 // Inside the window image's rendering (device.c vk_frame_begin): the game image into (vx, vy, vw, vh).
-void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8]) {
+void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, float vw, float vh, const float pv[8],
+                     uint64_t frame, uint64_t color_id, bool repeat) {
     if (!b || !b->image || (b->aspect & ~VK_IMAGE_ASPECT_COLOR_BIT)) return;
     // Dynamic: the image occupies the top-left part of the texture; FSR maps that part to its whole output, otherwise
     // the present samples the part
@@ -8880,7 +10655,7 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     bool upscaled = false, rcas_done = true;
     bool whole = pv[4] == 0 && pv[5] == 0 && pv[6] == 1 && pv[7] == 1;  // (no crop: the upscaled image lands 1:1)
     VkImageView src = post_process(cb, b, fx, fy, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh, &upscaled, whole,
-                                   &rcas_done);
+                                   &rcas_done, frame, color_id, repeat);
     float pvc[8];
     memcpy(pvc, pv, sizeof pvc);
     if (!upscaled) { pvc[4] *= fx; pvc[5] *= fy; pvc[6] *= fx; pvc[7] *= fy; }
@@ -9101,6 +10876,8 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_CLEAR_DEPTH_STENCIL:
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
+            if (kirby_rt.active && r->x[0] && st.rt.depth && st.rt.depth->debug_id == kirby_rt.texture_id)
+                kirby_rt.active = NULL;
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],
                     st.scissor[0][1], st.scissor[0][2], st.scissor[0][3]);
@@ -9233,7 +11010,45 @@ void renderer_interp_replay(void) {
     st = st_end;
 }
 
+// ---- timestamp-only lists: they cannot write images, geometry or game buffers.
+static bool overlap_timing_list(uint64_t handle, unsigned depth, unsigned *counters) {
+    if (!handle || depth > 8) return false;
+    for (unsigned guard = 0; guard < 64; ++guard) {
+        const CmdRec *r = (const CmdRec *)(uintptr_t)handle;
+        switch (r->op) {
+        case CMD_END: return true;
+        case CMD_JUMP: handle = r->x[0]; continue;
+        case CMD_CALL: {
+            if (r->x[0] > 16) return false;
+            const uint64_t *calls = (const uint64_t *)r->extra;
+            for (uint64_t i = 0; i < r->x[0]; ++i)
+                if (!overlap_timing_list(calls[i], depth + 1, counters)) return false;
+            break;
+        }
+        case CMD_BARRIER:
+            if (r->x[0]) return false;
+            break;
+        case CMD_REPORT_COUNTER:
+            if (r->x[0] != 0 || !r->x[1] || ++*counters > 16) return false;
+            break;
+        default: return false;
+        }
+        if (r->size < sizeof *r || r->size > 65536) return false;
+        handle += r->size;
+    }
+    return false;
+}
+// ---- end timestamp-only lists
+
 void backend_execute(uint64_t handle) {
+    unsigned counters = 0;
+    bool timing_tail = overlap_frame_markers_on() &&
+        atomic_load_explicit(&overlap_after_present, memory_order_acquire) &&
+        overlap_timing_list(handle, 0, &counters) && counters;
+    if (!timing_tail) {
+        atomic_store_explicit(&overlap_after_present, false, memory_order_release);
+        atomic_store_explicit(&overlap_timing_seq, 0, memory_order_release);
+    }
     PROF_T0();
     if (interp_list_submitted(handle)) st_frame_begin = st;  // (frame interpolation: the frame's first list)
     exec_list(handle, 0);
@@ -9243,4 +11058,10 @@ void backend_execute(uint64_t handle) {
     if (sync_submit < 0) sync_submit = getenv("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
     if (sync_submit) renderer_flush();
     else renderer_submit();
+    uint64_t issued = renderer_issued_seq();
+    if (timing_tail) {
+        atomic_store_explicit(&overlap_timing_begin,
+                              atomic_load_explicit(&overlap_work_seq, memory_order_relaxed), memory_order_relaxed);
+        atomic_store_explicit(&overlap_timing_seq, issued, memory_order_release);
+    } else atomic_store_explicit(&overlap_work_seq, issued, memory_order_relaxed);
 }

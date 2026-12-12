@@ -2,6 +2,29 @@
 
 Versions are tagged `vX.Y.Z`. Small fixes bump the last number; features and large fixes bump the middle one.
 
+## Unreleased
+
+- **Ray-traced shadows (experimental, off by default):** Graphics, Ray tracing in the launcher and the in-game menu
+  (`raytraced_shadows`). On a GPU with Vulkan ray queries the shadow map's opaque casters are traced: one-sided and
+  two-sided, indexed or not, each culled and depth-biased as the rasterizer draws it, at any Shadows size. Leaves and
+  grass keep their raster shadows. Takes effect at the next start.
+- **Ray-traced indirect lighting and reflections:** two individually switchable options in Graphics, Ray tracing.
+  Reuses the opaque shadow casters for diffuse bounce and glossy reflection rays. Uses the current
+  frame's material buffers to shade visible hits and the environment probes for other contributions.
+- **NVIDIA DLSS (experimental, Windows, GeForce RTX):** Graphics, Upscaler "NVIDIA DLSS" with its modes (Quality,
+  Balanced, Performance, Ultra Performance, DLAA). Matches depth and motion to the displayed scene's viewport
+  and keeps the HUD steady with a current-color mask. Resets history on scene changes and uses spatial scaling
+  for new frames when motion data is unavailable. Needs `kfl_dlss.dll` and NVIDIA's `nvngx_dlss.dll` next to the game
+  (docs/dlss.md).
+- **Dynamic ray-traced light (experimental):** current-frame emissive effects illuminate nearby surfaces with
+  geometry-tested shadows. Different-colored emitters remain independent; recurring warm particle layers can
+  compensate rapid layer-count changes without retaining a light after it disappears. Each RT effect has its own
+  strength control; local light count, shadow samples and an HDR ceiling are independently adjustable.
+  See [Ray tracing](docs/ray-tracing.md) for limitations and validation scope.
+- **Renderer stability:** growable shader/pipeline indexes avoid full-table lookup hangs. Already-completed GPU
+  submissions no longer trigger redundant waits, and timestamp-only query tails keep resource-writing command
+  lists on their original synchronization path.
+
 ## 0.5.0
 
 **Past the car scene, AMD cards past the first steps, prepared shaders kept.**

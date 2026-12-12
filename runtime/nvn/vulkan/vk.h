@@ -65,6 +65,10 @@ typedef struct {
     bool cb_early_reset;  // a slot's command buffers reset once its submission completes: PanVK (device.c; LARECOMP_VK_CB_EARLY_RESET)
     bool ssbo_chunks;  // stores and atomics from fragment and vertex shaders (exec.c: the heap in chunks counts misses)
     bool geometry;     // geometry shaders (exec.c: programs with one; without it their draws are skipped)
+    bool rt_shadows;   // opt-in Kirby shadow-map augmentation using ray queries and transform feedback
+    bool rt_emitter_capture;  // 64-bit fragment shader atomics for moving light sources
+    bool dlss;         // NVIDIA DLSS can run (dlss.c: kfl_dlss.dll loaded, NGX started on this device)
+    bool xfb;          // transform feedback and buffer device addresses are on (ray-traced shadows, DLSS's object motion)
     bool lazy_heap, bda;  // the heap imported chunk by chunk (device.c lazy_heap_predicted), buffer device addresses enabled for it
     bool heap_probe;      // one import tried at the start, lazy chunks if it runs out of memory (exec.c whole_import_probe_oom)
     // on by default on integrated GPUs only (device.c; LARECOMP_VK_LEAN_USAGE / LARECOMP_VK_SMAA_STENCIL /
@@ -98,6 +102,7 @@ uint64_t vk_completed_seq(void);
 void vk_wait_seq(uint64_t seq);
 void vk_full_barrier(VkCommandBuffer cb);
 void vk_end_pass(void);
+void vk_rt_local_finish_frame(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra);  // submit + one more cb (present)
 // GPU timer (exec.c gpu_timer_add): the window image's submission starts its counted work here (after its acquire wait)
 void vk_gpu_timer_window_start(void);

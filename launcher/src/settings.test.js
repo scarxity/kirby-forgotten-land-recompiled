@@ -13,7 +13,7 @@ test('every row sits in a tab, has a unique key and a default the page can show'
     assert.ok(tabs.includes(r.tab), r.key);
     assert.ok(['toggle', 'choice', 'slider'].includes(r.kind), r.key);
     assert.ok(r.label, r.key);
-    if (r.needs) assert.ok(ROWS.some((o) => o.key === r.needs.key), `${r.key} needs a row that exists`);
+    for (const n of r.needs ? [r.needs].flat() : []) assert.ok(ROWS.some((o) => o.key === n.key), `${r.key} needs a row that exists`);
     if (r.kind === 'toggle') assert.match(r.default, /^[01]$/, r.key);
     if (r.kind === 'choice') assert.ok(r.options.some(([v]) => v === valueOf(r, {}, {})), `${r.key}: its default is shown as an option`);
     if (r.kind === 'slider') assert.equal(valueOf(r, {}, {}), r.default, r.key);
@@ -95,6 +95,49 @@ test('a row that depends on another is greyed out as in the menu', () => {
   assert.equal(on('fps_advanced', { show_fps: 'top_left' }), true);
   assert.equal(on('rumble_strength', { rumble: '0' }), false);
   assert.equal(on('fullscreen', {}), true);
+  assert.equal(on('raytraced_shadows', {}), true);
+  assert.equal(on('raytraced_shadows', { shadows: 'off' }), false);
+});
+
+test('DLSS is an upscaler with its own mode, and it sets the resolution aside', () => {
+  const on = (key, ini) => enabled(row(key), (k) => get(k, ini));
+  assert.equal(get('upscaler', { upscaler: 'dlss' }), 'dlss');
+  assert.equal(get('dlss_mode'), 'quality');
+  assert.equal(get('dlss_mode', { dlss_mode: 'dlaa' }), 'dlaa');
+  assert.equal(get('dlss_mode', { dlss_mode: 'nonsense' }), 'quality');
+  assert.equal(on('dlss_mode', {}), false);
+  assert.equal(on('dlss_mode', { upscaler: 'dlss' }), true);
+  assert.equal(on('resolution', { upscaler: 'dlss' }), false);
+  assert.equal(on('dynamic_resolution', { upscaler: 'dlss' }), false);
+  assert.equal(on('dynamic_min', { upscaler: 'dlss', dynamic_resolution: '1' }), false);
+  assert.equal(on('resolution', { upscaler: 'fsr1' }), true);
+  const c = readFileSync(new URL('../../runtime/settings.c', import.meta.url), 'utf8');
+  assert.match(c, /fprintf\(f, "dlss_mode = %s\\n"/, 'the in-game menu keeps the mode when it saves');
+});
+
+test('ray-traced shadows are off unless chosen, and saved as the game reads them', () => {
+  assert.equal(get('raytraced_shadows'), '0');
+  assert.equal(get('raytraced_shadows', { raytraced_shadows: '1' }), '1');
+  assert.deepEqual(toWrite(row('raytraced_shadows'), '1'), ['ini', 'raytraced_shadows', '1']);
+  const c = readFileSync(new URL('../../runtime/settings.c', import.meta.url), 'utf8');
+  assert.match(c, /fprintf\(f, "raytraced_shadows = %d\\n"/, 'the in-game menu keeps the key when it saves');
+});
+
+test('receiver effects default to off and depend on active ray-traced shadows', () => {
+  const c = readFileSync(new URL('../../runtime/settings.c', import.meta.url), 'utf8');
+  const manifest = JSON.parse(readFileSync(new URL('../../recomplauncher.json', import.meta.url), 'utf8'));
+  for (const [key, field] of [['soft_rt_shadows', 'rt_soft_shadows'], ['rt_indirect', 'rt_indirect'], ['rt_reflections', 'rt_reflections']]) {
+    const control = row(key);
+    const on = (ini) => enabled(control, (k) => get(k, ini));
+    assert.equal(get(key), '0');
+    assert.equal(on({}), false);
+    assert.equal(on({ raytraced_shadows: '1' }), true);
+    assert.equal(on({ raytraced_shadows: '1', shadows: 'off' }), false);
+    assert.deepEqual(toWrite(control, '1'), ['ini', key, '1']);
+    assert.equal(manifest.settings.find(({ id }) => id === key).defaults[key], '0');
+    assert.ok(c.includes(`!strcmp(key, "${key}")) g_settings.${field} =`));
+    assert.ok(c.includes(`fprintf(f, "${key} = %d\\n", g_settings.${field})`));
+  }
 });
 
 test('what a change stores', () => {

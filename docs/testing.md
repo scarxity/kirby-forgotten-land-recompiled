@@ -1,5 +1,55 @@
 # Testing
 
+## Vulkan ray tracing and DLSS inputs
+
+`make test-ray-query` runs without a window or game files on Windows and Linux. It checks Vulkan ray
+queries including bounded secondary rays, the D16 depth-map merge and, on GPUs with transform feedback, a translated vertex shader
+feeding indexed triangles directly into a bottom-level acceleration structure. It then rasterizes and
+traces the same triangles for every cull mode, front face and a few depth biases
+(`tools/test_rt_facing.c`) and checks that both maps cover the same texels and that a hit is never
+nearer than the rasterizer's depth.
+
+Ray-traced shadows are the Graphics setting `raytraced_shadows` (launcher: Graphics, Ray tracing).
+`LARECOMP_RT_SHADOWS=1` or `0` overrides it. In the 900 × 900 depth pass observed in Kirby 1.0.0
+(or that map scaled by the Shadows setting), the pass captures opaque triangle lists, indexed or
+not, one-sided or two-sided, after the game's vertex shader and traces along the light's depth axis.
+One-sided draws are culled as the rasterizer culls them (one BLAS per cull group), and each hit
+gets its draw's depth bias. Only nearer ray hits update the D16 shadow map: alpha-tested casters
+(leaves, grass) and other unsupported draws keep their raster depth. The game's shadow filtering
+and lighting use the resulting map through their existing shaders.
+
+**Soft ray-traced shadows** (`soft_rt_shadows`, off by default) requires ray-traced shadows. Three
+verified Kirby 1.0.0 lighting shaders reuse the existing light-space receiver coordinates and trace
+13 samples across a directional light's disk. The penumbra depends on the distance from the blocker
+to the receiver. The disk pattern is fixed across frames. The original lighting calculation supplies
+the fallback on draws without a matching shadow map or acceleration structure and retains the game's
+distance fade. Raster-only casters can still contribute via the original comparison.
+
+The headless test checks a clear contact edge and fractional visibility at a more distant receiver.
+For an in-game comparison, use the same camera and resolution with both shadow options on, then turn
+off the soft option. In a stage, F8 in the diagnostic build logs `[rt-lighting]` for the draws
+using the new shader. Compare the GPU frame time with DLSS in the same mode for both runs.
+
+**Ray-traced indirect lighting** (`rt_indirect`) and **Ray-traced reflections** (`rt_reflections`)
+can be enabled separately under Graphics, Ray tracing. Both use the opaque geometry captured by the
+ray-traced shadows option. The verified Kirby 1.0.0 deferred lighting shader traces three diffuse
+rays or one reflection ray on glossy surfaces and checks each hit against the current frame's view
+depth. It approximates the hit's radiance from the material, sun, shadow map and diffuse probe. The
+game's environment probes supply the contribution where the hit leaves the captured lighting volume
+or lacks a visible material sample. The lighting stays on the deferred 3D surfaces.
+
+The headless test checks the closest secondary hit, non-unit ray directions and misses beyond the ray
+limit or light volume. It also checks DLSS viewport remapping with an offset source, object and camera
+motion, depth and the HUD mask on GPUs with extended storage image formats.
+
+`LARECOMP_COPY_TRACE=hotkey` records draw state and texture subresources on F8. Press it in a stage
+to get `[ct]` entries plus a `[rt-shadows]` entry for the merge: the traced two-sided and one-sided
+draws, the capture's fill, and the draws that kept raster depth with the reason (alpha-test,
+topology, state, no-free-varying, shader-building, busy, capture-full). With the setting off the
+Vulkan backend uses its normal path. `LARECOMP_GPUPROF_AT=<frame>` lists the pass's GPU time in
+`rt-shadows:` rows (capture clear, BLAS + TLAS builds, trace). On an RTX 3080 in Level1/Stage1 at
+1080p that was about 1.25 ms a frame for 170 traced draws (410k captured vertices).
+
 Two kinds of checks, split by one rule: **CI never sees the game.** The repo holds none, and the project never
 distributes it. So CI runs only what needs no game files and no GPU. What needs the player's own extracted files runs
 on a PC with one command.

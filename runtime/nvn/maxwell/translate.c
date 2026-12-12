@@ -21,6 +21,12 @@
 #include <string.h>
 
 #include "shader.h"
+#include "kirby_shadow_receivers.h"
+#include "../vulkan/rt_soft_shadow.h"
+#include "../vulkan/rt_secondary_ray.h"
+#include "../vulkan/rt_indirect_lighting.h"
+#include "../vulkan/rt_local_lights.h"
+#include "../vulkan/rt_light_limits.h"
 
 uint64_t maxwell_gmem_base, maxwell_gmem_size;
 uint32_t maxwell_gmem_chunk_shift;  // 0: one buffer for the whole heap (GLSL; shader.h)
@@ -32,6 +38,7 @@ bool maxwell_glsl_fast_minmax;  // the GPU's min / max / clamp for fmin / fmax /
 bool maxwell_glsl_push;  // c1 inlined + push constants by default (exec.c: Mali, Adreno)
 bool maxwell_glsl_tint_branch;  // the recolour code behind a specialization constant (exec.c: Adreno, Mali)
 bool maxwell_glsl_quad_deriv;  // fragment quad xor shuffles through derivatives (exec.c: no subgroups in fragment shaders)
+bool maxwell_glsl_emitter_reduce; // combine luminous moments within each fragment subgroup before atomics
 const uint8_t *maxwell_const_data;
 uint32_t maxwell_const_size;
 bool maxwell_gmem_mirror;  // (shader.h)
@@ -1026,6 +1033,28 @@ static void stack_pop(Ctx *c, const char *n, bool keep, uint32_t pc) {  // keep:
     sp(&c->body, "%s15; } continue;\n", n);
 }
 
+static unsigned rt_lighting_flags(const ShaderKey *key, unsigned receiver) {
+    if (!receiver || receiver >= KIRBY_SHADOW_RECEIVER_COUNT) return 0;
+    unsigned flags = key->rt_lighting_flags ? key->rt_lighting_flags : KIRBY_RT_SOFT_SHADOW;
+    return receiver == KIRBY_RT_DEFERRED_RECEIVER ? flags : flags & KIRBY_RT_SHADOWS;
+}
+
+uint32_t maxwell_glsl_flow_mode(const ShaderKey *key, int stage) {
+    if (!key || !key->glsl) return 0;
+    static int stacks = -2, structure = -2;
+    if (stacks == -2) {
+        const char *e = getenv("LARECOMP_VK_STATIC_STACKS");
+        stacks = e ? atoi(e) != 0 : -1;
+    }
+    if (structure == -2) {
+        const char *e = getenv("LARECOMP_VK_STRUCTURE");
+        structure = e ? atoi(e) != 0 : -1;
+    }
+    bool receiver = stage == STAGE_FRAGMENT && rt_lighting_flags(key, key->soft_shadow_receiver);
+    bool use = maxwell_glsl_structured || receiver;
+    return (stacks >= 0 ? stacks != 0 : use) | ((structure >= 0 ? structure != 0 : use) << 1);
+}
+
 static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     char t[2048], u[2048];
     int d = (int)bits(w, 0, 8), a = (int)bits(w, 8, 8);
@@ -1043,6 +1072,23 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
     bool guarded = !(pr == PT && !prn);
     if (pr == PT && prn) return;  // @!pt: never executes
     if (guarded) sp(&c->body, "  if (%s) {\n", P(pr, prn));
+    unsigned rt = c->glsl && c->stage == STAGE_FRAGMENT && c->key ? c->key->soft_shadow_receiver : 0;
+    unsigned flags = rt_lighting_flags(c->key, rt);
+    bool secondary = flags & (KIRBY_RT_INDIRECT | KIRBY_RT_REFLECTIONS | KIRBY_RT_LOCAL_LIGHTS);
+    const KirbyShadowReceiver *receiver = flags & KIRBY_RT_SHADOWS ? &kirby_shadow_receivers[rt] : NULL;
+    if (receiver && pc == receiver->uv_pc) {
+        const char *u = R(receiver->uv_x), *v = R(receiver->uv_y);
+        sp(&c->body, "    kirby_shadow_uv = vec2(as_type<float>(%s), as_type<float>(%s));\n", u, v);
+    }
+    if (receiver && pc == receiver->depth_pc)
+        sp(&c->body, "    kirby_shadow_depth = as_type<float>(%s);\n", R(receiver->depth));
+    // The verified deferred shader reads the material, reconstructs the world position,
+    // then samples the specular and diffuse probes. Replace those samples before the game's BRDF.
+    if (secondary && pc == 48)
+        sp(&c->body, "    kirby_screen_uv = vec2(as_type<float>(r4), as_type<float>(r5));\n");
+    if (secondary && pc == 2768)
+        sp(&c->body, "    kirby_rt_lighting(kirby_world, kirby_normal, kirby_screen_uv, kirby_roughness,\n"
+                     "                      kirby_bounce, kirby_reflection, kirby_local_light);\n");
 
 #define OPM(val, mask) ((w & (uint64_t)(mask)) == (uint64_t)(val))
     if (OPM(0xe300000000000000ull, 0xfff0000000000000ull)) {  // EXIT
@@ -2030,6 +2076,27 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         fail(c, "unknown instruction %016llx at %#x", (unsigned long long)w, pc);
     }
     (void)op13;
+    if (receiver && pc == receiver->visibility_pc) {
+        const char *v = R(receiver->visibility);
+        sp(&c->body, "    %s = as_type<uint>(kirby_trace_shadow(kirby_shadow_uv, kirby_shadow_depth, as_type<float>(%s)));\n", v, v);
+    }
+    if (secondary && pc == 56)
+        sp(&c->body, "    kirby_roughness = as_type<float>(r2);\n");
+    if (secondary && pc == 584)
+        sp(&c->body, "    kirby_world = vec3(as_type<float>(r21), as_type<float>(r30), as_type<float>(r20));\n"
+                     "    kirby_normal = vec3(as_type<float>(r18), as_type<float>(r19), as_type<float>(r6));\n");
+    if ((flags & KIRBY_RT_REFLECTIONS) && pc == 2768)
+        sp(&c->body, "    if (kirby_reflection.a > 0.0) {\n"
+                     "      vec3 reflected = mix(vec3(as_type<float>(r0), as_type<float>(r1), as_type<float>(r26)),\n"
+                     "                           kirby_reflection.rgb, kirby_reflection.a);\n"
+                     "      r0 = as_type<uint>(reflected.r); r1 = as_type<uint>(reflected.g); r26 = as_type<uint>(reflected.b);\n"
+                     "    }\n");
+    if ((flags & KIRBY_RT_INDIRECT) && pc == 2824)
+        sp(&c->body, "    if (kirby_bounce.a > 0.0) {\n"
+                     "      vec3 irradiance = vec3(as_type<float>(r2), as_type<float>(r3), as_type<float>(r44))\n"
+                     "                        * (1.0 - kirby_bounce.a) + kirby_bounce.rgb;\n"
+                     "      r2 = as_type<uint>(irradiance.r); r3 = as_type<uint>(irradiance.g); r44 = as_type<uint>(irradiance.b);\n"
+                     "    }\n");
     if (guarded) sp(&c->body, "  }\n");
 }
 
@@ -2358,6 +2425,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     ShaderInfo *info = c->info;
     const ShaderKey *key = c->key;
     int stage = c->stage;
+    bool capture_clip = false;
+    unsigned rt_flags = stage == STAGE_FRAGMENT && key ? rt_lighting_flags(key, key->soft_shadow_receiver) : 0;
+    bool traced_shadows = rt_flags & KIRBY_RT_SHADOWS;
+    bool secondary = rt_flags & (KIRBY_RT_INDIRECT | KIRBY_RT_REFLECTIONS | KIRBY_RT_LOCAL_LIGHTS);
+    bool capture_emission = stage == STAGE_FRAGMENT && key && key->rt_capture_emission;
+    bool local_lights = rt_flags & KIRBY_RT_LOCAL_LIGHTS;
     Str body = {0};
     glsl_rewrite(c, &body, c->body.buf ? c->body.buf : "");
     push_promote(c, &body);
@@ -2369,6 +2442,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     int set = stage == STAGE_FRAGMENT ? 1 : stage == STAGE_GEOMETRY ? 3 : 0;
     Str s = {0};
     sp(&s, "#version 460\n");  // (the prelude's first line; an extension directive has to follow it)
+    if (rt_flags) sp(&s, "#extension GL_EXT_ray_query : require\n");
+    if (capture_emission) sp(&s, "#extension GL_EXT_shader_atomic_int64 : require\n");
     if (info->uses_gmem && maxwell_gmem_chunk_shift && maxwell_gmem_lazy) sp(&s, "#extension GL_EXT_buffer_reference : require\n");
     sp(&s, "%s", glsl_prelude + sizeof "#version 460\n" - 1);
     static int exact = -1;
@@ -2513,9 +2588,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                    "gfast_.w[%uu + i] = gmap[%d].y; return gmap[i].z + (o >> 2); } } "
                    "return 0xFFFFFFFFu; }\n", GMAP_MAX, GFAST_FLAG_WORD, GMAP_MAX);
     }
-    if (c->uses_rscale && stage != STAGE_VERTEX) {
+    if ((c->uses_rscale || rt_flags) && stage != STAGE_VERTEX) {
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
-           (key && key->flip_x) ? 66 : 65);  // ([65]: mirror mode's render target width)
+           rt_flags ? KIRBY_RT_LIMITS_ROW + 1 : (key && key->flip_x) ? 66 : 65);
         info->uses_rscale = true;
     }
     bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
@@ -2552,21 +2627,36 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // compiler fuses or reorders the math feeding it (MSL gets this from preserveInvariance; without it foliage
         // drawn twice flickered black)
         sp(&s, "invariant gl_Position;\nprecise gl_Position;\n");
+        if (key && key->rt_emitter_center)
+            sp(&s, "layout(location = %u) out vec3 kirby_emitter_corner;\n", (key->rt_emitter_center & 255) - 1);
         for (int i = 0; i < 32; i++)
             if (c->out_attr_mask & (1u << i)) sp(&s, "layout(location = %d) out vec4 v%d;\n", i, i);
+        if (key && key->capture_clip_position) {
+            // Vulkan guarantees 64 vertex output components. The caller only uses this variant when a slot is free.
+            for (int i = 0; i < 16; i++) {
+                if (c->out_attr_mask & (1u << i)) continue;
+                sp(&s, "layout(location = %d, xfb_buffer = 0, xfb_offset = 0, xfb_stride = 16) out vec4 captured_position;\n", i);
+                capture_clip = true;
+                break;
+            }
+        }
     } else if (stage == STAGE_FRAGMENT) {
         for (int i = 0; i < 32; i++) {
             if (!(c->in_attr_mask & (1u << i))) continue;
             const char *interp = (c->flat_mask & (1u << i)) ? "flat " : (c->noperspective_mask & (1u << i)) ? "noperspective " : "";
             sp(&s, "layout(location = %d) %sin vec4 v%d;\n", i, interp, i);
         }
+        if (key && key->rt_emitter_center)
+            sp(&s, "layout(location = %u) in vec3 kirby_emitter_corner;\n#define KIRBY_EMITTER_CENTER\n",
+               (key->rt_emitter_center & 255) - 1);
         for (int rt = 0; rt < 8; rt++) {
             if (!((c->omap_target >> (rt * 4)) & 0xF)) continue;
             int kind = key ? key->rt_kind[rt] : 0;
             sp(&s, "layout(location = %d) out %s c%d;\n", rt, kind == 1 ? "ivec4" : kind == 2 ? "uvec4" : "vec4", rt);
         }
+        if (rt_flags & KIRBY_RT_LOCAL_ONLY) sp(&s, "layout(location = 1) out vec4 kirby_reactivity;\n");
         if (c->omap_depth) info->writes_depth = true;
-        if (glsl_early_tests(c)) sp(&s, "layout(early_fragment_tests) in;\n");
+        if (glsl_early_tests(c) && !capture_emission) sp(&s, "layout(early_fragment_tests) in;\n");
     } else if (stage == STAGE_GEOMETRY) {
         sp(&s, "layout(triangles) in;\n");
         if (c->gs_invocations > 1) sp(&s, "layout(invocations = %d) in;\n", c->gs_invocations);
@@ -2580,7 +2670,65 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "layout(local_size_x_id = 0, local_size_y_id = 1, local_size_z_id = 2) in;\n");
         if (c->uses_shared) sp(&s, "shared uint smem[%d];\n", c->smem_words);
     }
+    if (rt_flags)
+        sp(&s, "layout(set = %u, binding = 0) uniform accelerationStructureEXT kirby_shadow_scene;\n"
+               "#define kirby_rt_strength rscale[%u]\n"
+               "#define KIRBY_RT_LIGHT_LIMITS rscale[%u]\n", KIRBY_SOFT_SHADOW_SET, KIRBY_RT_STRENGTH_ROW, KIRBY_RT_LIMITS_ROW);
+    if (capture_emission || local_lights)
+        sp(&s, "layout(std140, set = 1, binding = %u) uniform KirbyEmitterParams {\n"
+               "    vec4 kirby_emitter_view; vec4 kirby_emitter_options;\n"
+               "    mat4 kirby_emitter_to_world; vec4 kirby_emitter_jitter;\n"
+               "};\n", KIRBY_RT_EMITTER_PARAMS);
+    if (capture_emission)
+        sp(&s, "layout(std430, set = 1, binding = %u) buffer KirbyEmitterSums { uint64_t kirby_emitter_sums[]; };\n"
+               "#define KIRBY_EMITTER_SHARDS %uu\n#define KIRBY_EMITTER_MOMENTS %uu\n"
+               "%s\n%s\n", KIRBY_RT_EMITTER_BUFFER, KIRBY_RT_EMITTER_SHARDS,
+               KIRBY_RT_EMITTER_MOMENTS,
+               maxwell_glsl_emitter_reduce ? "#extension GL_KHR_shader_subgroup_basic : require\n"
+                   "#extension GL_KHR_shader_subgroup_arithmetic : require\n#define KIRBY_EMITTER_REDUCE\n" : "",
+               vk_rt_emitter_capture_glsl);
+    if (local_lights)
+        sp(&s, "struct KirbyLocalLight { vec4 position; vec4 color_energy; vec4 stability; };\n"
+               "layout(std430, set = 1, binding = %u) readonly buffer KirbyEmitters { KirbyLocalLight kirby_emitters[]; };\n",
+               KIRBY_RT_EMITTER_BUFFER);
+    if (traced_shadows) {
+        sp(&s, "%s\n", vk_rt_soft_shadow_glsl);
+        sp(&s, "float kirby_trace_shadow(vec2 uv, float depth, float raster) {\n"
+               "    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);\n"
+               "    float center;\n");
+        if (rt_flags & KIRBY_RT_SOFT_SHADOW)
+            sp(&s, "    float radius = mix(0.018, 0.105, kirby_rt_strength.y);\n"
+                   "    float soft = rt_soft_visibility(kirby_shadow_scene, vec3(ndc, depth), vec2(radius), 0.0004, center);\n");
+        else
+            sp(&s, "    rt_soft_visibility(kirby_shadow_scene, vec3(ndc, depth), vec2(0.0), 0.0004, center);\n");
+        sp(&s, "    float visibility = raster;\n");
+        if (rt_flags & KIRBY_RT_HARD_SHADOW)
+            sp(&s, "    float coverage = 1.0 - %s;\n"
+                   "    visibility = mix(raster, min(raster * 0.74, 0.33), kirby_rt_strength.x * coverage);\n",
+                   (rt_flags & KIRBY_RT_SOFT_SHADOW) ? "soft" : "center");
+        if (rt_flags & KIRBY_RT_SOFT_SHADOW)
+            sp(&s, "    float edge = 4.0 * soft * (1.0 - soft);\n"
+                   "    float penumbra = clamp(soft, visibility - 0.24, visibility + mix(0.03, 0.20, raster));\n"
+                   "    visibility = mix(visibility, penumbra, kirby_rt_strength.y * edge);\n");
+        sp(&s, "    return visibility;\n}\n");
+    }
+    if (secondary) {
+        sp(&s, "%s\n", vk_rt_light_limits_glsl);
+        if (rt_flags & KIRBY_RT_LOCAL_ONLY) sp(&s, "#define KIRBY_RT_LOCAL_ONLY\n");
+        if (rt_flags & KIRBY_RT_INDIRECT) sp(&s, "#define KIRBY_HAS_RT_INDIRECT\n");
+        if (rt_flags & KIRBY_RT_REFLECTIONS) sp(&s, "#define KIRBY_HAS_RT_REFLECTIONS\n");
+        sp(&s, "%s\n", vk_rt_secondary_ray_glsl);
+        if (local_lights) sp(&s, "#define KIRBY_HAS_RT_LOCAL_LIGHTS\n%s\n", vk_rt_local_lights_glsl);
+        sp(&s, "%s\n", vk_rt_indirect_lighting_glsl);
+    }
     sp(&s, "void main() {\n");
+    if (traced_shadows) sp(&s, "    vec2 kirby_shadow_uv = vec2(-1.0);\n    float kirby_shadow_depth = -1.0;\n");
+    if (secondary)
+        sp(&s, "    vec3 kirby_world = vec3(0.0), kirby_normal = vec3(0.0);\n"
+               "    vec2 kirby_screen_uv = vec2(-1.0);\n"
+               "    float kirby_roughness = 1.0;\n"
+               "    vec4 kirby_bounce = vec4(0.0), kirby_reflection = vec4(0.0);\n"
+               "    vec3 kirby_local_light = vec3(0.0);\n");
     if (stage == STAGE_VERTEX) {
         sp(&s, "  gl_Position = vec4(0, 0, 0, 1);\n");
         for (int i = 0; i < 32; i++)
@@ -2620,9 +2768,17 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     }
     free(body.buf);
     if (stage == STAGE_VERTEX) {
+        if (key && key->rt_emitter_center) sp(&s, "  kirby_emitter_corner = a0.xyz;\n");
         if (key && key->flip_y) sp(&s, "  gl_Position.y = -gl_Position.y;\n");
         if (key && key->flip_x) sp(&s, "  gl_Position.x = -gl_Position.x;\n");
         if (key && key->depth_minus_one) sp(&s, "  gl_Position.z = (gl_Position.z + gl_Position.w) * 0.5f;\n");
+        if (capture_clip) {
+            // An x-coordinate NaN marks a triangle inactive for a Vulkan acceleration-structure build.
+            sp(&s, "  vec3 capture_ndc = gl_Position.xyz / gl_Position.w;\n"
+                   "  captured_position = gl_Position.w > 0.0 && !isinf(gl_Position.w) &&\n"
+                   "      !any(isnan(capture_ndc)) && !any(isinf(capture_ndc))\n"
+                   "      ? vec4(capture_ndc, 1.0) : vec4(uintBitsToFloat(0x7fc00000u), 0.0, 0.0, 0.0);\n");
+        }
     } else if (stage == STAGE_FRAGMENT) {
         int r = 0;
         for (int rt = 0; rt < 8; rt++) {
@@ -2644,6 +2800,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                 r++;
             }
         }
+        if (rt_flags & KIRBY_RT_LOCAL_ONLY)
+            sp(&s, "  c0 = vec4(kirby_rt_limit_radiance(kirby_local_light + kirby_dynamic_bounce + kirby_dynamic_reflection,\n"
+                   "                                     KIRBY_RT_LIGHT_LIMITS.z * 2.0), 0.0);\n"
+                   "  kirby_reactivity = vec4(dot(c0.rgb, vec3(0.2126, 0.7152, 0.0722)));\n");
+        else if (local_lights) sp(&s, "  c0.rgb += kirby_local_light;\n");
         if (tint)
             sp(&s, "  if (ltint[0].w > 0.0f) { vec3 g = c0.rgb; float l = dot(g, vec3(0.299f, 0.587f, 0.114f));\n"
                    "    c0.rgb = mix(g, ltint[0].rgb * pow(l, ltint[1].w) + ltint[1].rgb * l, ltint[0].w); }\n");
@@ -2652,6 +2813,8 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         if (tint && maxwell_glsl_tint_branch) sp(&s, "  if (RECOLOUR) { if (false) {}\n");
         if (tint) emit_recolour(&s, "c0", "vec3", "vec4");
         if (tint && maxwell_glsl_tint_branch) sp(&s, "  }\n");
+        if (capture_emission)
+            sp(&s, "  kirby_record_emission(vec4(c0.rgb, %s));\n", (c->omap_target & 8) ? "c0.a" : "1.0");
         if (c->omap_depth) {
             if (c->reg_used[r + 1]) sp(&s, "  gl_FragDepth = as_f(r%d);\n", r + 1);
             else sp(&s, "  gl_FragDepth = gl_FragCoord.z;\n");
@@ -2662,6 +2825,13 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
     info->int_reads = glsl_int_reads(s.buf, stage);
     info->attr_mask = c->in_attr_mask;
     info->out_mask = stage == STAGE_FRAGMENT ? c->omap_target : c->out_attr_mask;
+    // The local-light replay adds a render target absent from the game header.
+    if (rt_flags & KIRBY_RT_LOCAL_ONLY) info->out_mask |= 0x10u;
+    if (key && key->rt_emitter_center) {
+        uint32_t bit = 1u << ((key->rt_emitter_center & 255) - 1);
+        if (stage == STAGE_VERTEX) info->out_mask |= bit;
+        if (stage == STAGE_FRAGMENT) info->attr_mask |= bit;
+    }
     for (int i = 0; i < 18; i++) info->cbuf_used[i] = (info->cbuf_dynamic & (1u << i)) ? 0 : c->cbuf_need[i] * 16;
     free(c->body.buf);
     free(c);
@@ -3451,10 +3621,9 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
             any_branch = true;
         (void)is_branch_target_op;
     }
+    uint32_t flow_mode = maxwell_glsl_flow_mode(key, stage);
     if (any_branch && c->glsl) {
-        static int ss = -1;
-        if (ss < 0) { const char *e = getenv("LARECOMP_VK_STATIC_STACKS"); ss = e ? atoi(e) != 0 : maxwell_glsl_structured; }
-        if (ss) {
+        if (flow_mode & 1u) {
             c->pop_target = calloc(end + 1, sizeof *c->pop_target);
             c->static_stacks = static_stacks_resolve((const uint64_t *)code, end, label, c->pop_target, c->brx, c->nbrx);
             static unsigned ss_yes, ss_no;  // (a progress line now and then: how many shaders lost their stacks)
@@ -3465,8 +3634,7 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     }
     Ast *plan = NULL; SBlock *sblk = NULL; int nsblk = 0; int *blk_of = NULL; Str saved_body = {0};
     if (c->static_stacks) {
-        static int st = -1;
-        if (st < 0) { const char *e = getenv("LARECOMP_VK_STRUCTURE"); st = e ? atoi(e) != 0 : maxwell_glsl_structured; }
+        bool st = (flow_mode & 2u) != 0;
         if (st && struct_blocks((const uint64_t *)code, end, label, c->pop_target, c->brx, c->nbrx, &sblk, &nsblk, &blk_of)) {
             plan = ast_build(c, sblk, nsblk);
             c->structured = plan != NULL;

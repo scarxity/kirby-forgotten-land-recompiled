@@ -703,6 +703,7 @@ static void tab_display(void) {
     // (user 2026-11-12) Resolution first, then Dynamic resolution - its own toggle, Resolution set aside while it's
     // on - with the FPS target it holds and its floor; the Upscaler further down, above Anti-aliasing
     bool dyn = g_settings.dyn_res;
+    bool dlss_size = g_dlss_render_scale > 0;
     // display order -> RES_* (the ini / enum order predates the menu order)
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right 1x-4x; user 2026-10-11)
@@ -716,6 +717,7 @@ static void tab_display(void) {
             if (res_mode[i] == g_settings.res_mode) ri = i;
             if (res_mode[i] == g_default_res_mode) rdef = i;
         }
+        if (dlss_size) ri = RES_MATCH_AT;
         float sx, sy;
         renderer_get_scale(&sx, &sy);
         char d[1024];  // (in the menus' language already: the row leaves it as it is)
@@ -727,11 +729,17 @@ static void tab_display(void) {
                      : L("How sharp the 3D image is. Match display uses your screen's resolution. 1x to 4x multiply the "
                          "Switch's 1080p. 75%%, 50%% and 25%% are for slower machines.\n\nRendering at %.0f x %.0f."),
                  1920.0 * sx, 1080.0 * sy);
-        char note[32];  // (the preview's value: "50% (800×450)", its text the user's - 2026-11-03)
-        snprintf(note, sizeof note, "%.0f×%.0f", 1920.0 * sx, 1080.0 * sy);
+        int ow=0,oh=0;
+        output_scale_output_size(&ow,&oh);
+        char note[128];
+        snprintf(note,sizeof note,L("Output %d×%d; internal %.0f×%.0f"),ow,oh,1920.0*sx,1080.0*sy);
+        if (g_settings.upscaler == UPSCALE_DLSS) {
+            snprintf(d,sizeof d,"%s\n\n%s",L("DLSS mode sets the internal render resolution. The final image uses your display's resolution."),note);
+        }
         preview_text(LN("Configure the resolution used for rendering the game. Higher values are more demanding on "
                         "your graphics hardware."), note);
         if (dyn) opt_disable_next(), opt_needs_next("Dynamic resolution", "Off");
+        else if (g_dlss_render_scale > 0) opt_disable_next(), opt_needs_next("Upscaler", "AMD FSR 1");
         if (opt_preview("Resolution", &ri, res, NRES, rdef, d, false))
             g_settings.res_mode = res_mode[ri], g_settings.res_auto = false;
     }
@@ -782,14 +790,17 @@ static void tab_display(void) {
         static const char *ups[] = {LN("Bilinear"), LN("MetalFX")};
         const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. MetalFX is "
                             "Apple's upscaler and looks sharper, Bilinear is plain and soft.");
-#else
-        static const char *ups[] = {LN("Bilinear"), LN("AMD FSR 1")};
+#else  // (and NVIDIA DLSS: runtime/nvn/vulkan/dlss.c - it sets the render size itself, so it is never greyed out)
+        static const char *ups[] = {LN("Bilinear"), LN("AMD FSR 1"), LN("NVIDIA DLSS")};
         const char *ud = LN("How the picture is scaled up when it renders below your window's resolution. AMD FSR 1 "
-                            "sharpens edges as it scales, Bilinear is plain and soft.");
+                            "sharpens edges as it scales, Bilinear is plain and soft. NVIDIA DLSS (GeForce RTX) rebuilds "
+                            "the picture from several frames. Its mode chooses the internal resolution; the final image "
+                            "uses your display's resolution. Changes apply immediately. Without an RTX card the game uses AMD FSR 1.");
 #endif
-        int ui = g_settings.upscaler == UPSCALE_BILINEAR ? 0 : 1;
+        int ui = g_settings.upscaler == UPSCALE_BILINEAR ? 0 : g_settings.upscaler == UPSCALE_DLSS ? 2 : 1;
+        int nups = (int)(sizeof ups / sizeof ups[0]);
         char udm[1024];
-        if (!scaled) {  // (renders at the window's size or above: nothing to scale up)
+        if (!scaled && nups == 2) {  // (renders at the window's size or above: nothing to scale up)
             snprintf(udm, sizeof udm, "%s\n\n%s", L(ud),
                      L("Does nothing unless the game renders below your screen's resolution: a lower Resolution, or "
                        "Dynamic resolution."));
@@ -797,8 +808,17 @@ static void tab_display(void) {
             opt_disable_next();  // (its note says why, in place of a "Needs" line: no one value turns it on)
         }
         preview_text(LN("Configure how the game is scaled up to fit your window."), NULL);
-        if (opt_preview("Upscaler", &ui, ups, 2, g_default_upscaler == UPSCALE_BILINEAR ? 0 : 1, ud))
-            g_settings.upscaler = ui ? UPSCALE_SHARP : UPSCALE_BILINEAR, g_settings.upscaler_auto = false;
+        if (opt_preview("Upscaler", &ui, ups, nups, g_default_upscaler == UPSCALE_BILINEAR ? 0 : 1, ud))
+            g_settings.upscaler = ui == 2 ? UPSCALE_DLSS : ui ? UPSCALE_SHARP : UPSCALE_BILINEAR, g_settings.upscaler_auto = false;
+#ifndef __APPLE__
+        static const char *modes[N_DLSS_MODES] = {LN("Quality"), LN("Balanced"), LN("Performance"), LN("Ultra Performance"),
+                                                  LN("DLAA")};
+        if (g_settings.upscaler != UPSCALE_DLSS) opt_disable_next(), opt_needs_next("Upscaler", "NVIDIA DLSS");
+        opt_preview("DLSS mode", &g_settings.dlss_mode, modes, N_DLSS_MODES, DLSS_MODE_QUALITY,
+                        "The resolution DLSS draws at before it rebuilds the picture: Quality two thirds of your screen's, "
+                        "Balanced 58%, Performance half, Ultra Performance a third. DLAA draws at your screen's resolution "
+                        "and only smooths edges.");
+#endif
     }
     static const char *aa[] = {LN("Off"), LN("SMAA")};
     preview_text(LN("Configure the smoothing of jagged edges. SMAA keeps textures sharp."), NULL);
@@ -815,6 +835,67 @@ static void tab_display(void) {
                "The shadows that objects and characters cast. 2x to 4x draw them at that many times the Switch's "
                "resolution, so their edges are sharper. Higher uses more graphics memory. 0.5x is faster with blockier "
                "edges. Off removes them.");
+
+#ifndef __APPLE__  // (Vulkan ray queries: runtime/nvn/vulkan/exec.c rt_shadow_*; the launcher's Ray tracing card)
+    opt_section("Ray tracing");
+    if (g_settings.shadow_quality == SHADOW_OFF) opt_disable_next(), opt_needs_next("Shadows");
+    opt_toggle("Ray-traced shadows", &g_settings.rt_shadows, false,
+               "Traces the opaque shadow casters with your graphics card's ray tracing cores (NVIDIA RTX 20, AMD RX 6000 "
+               "or newer). Leaves and grass keep their usual shadows. Takes effect the next time the game starts.");
+    static const char *const strengths[] = {LN("Low"), LN("Medium"), LN("High")};
+    const auto need_ray_traced_scene = [] {
+        if (g_settings.shadow_quality == SHADOW_OFF) opt_disable_next(), opt_needs_next("Shadows");
+        else if (!g_settings.rt_shadows) opt_disable_next(), opt_needs_next("Ray-traced shadows");
+    };
+    const auto strength = [&](const char *label, int *setting, const char *description, bool on, const char *parent) {
+        opt_indent(1);
+        if (g_settings.shadow_quality != SHADOW_OFF && g_settings.rt_shadows && !on)
+            opt_disable_next(), opt_needs_next(parent);
+        else
+            need_ray_traced_scene();
+        opt_choice(label, setting, strengths, N_RT_STRENGTHS, RT_STRENGTH_MEDIUM, description);
+        opt_indent(-1);
+    };
+    strength(LN("Ray-traced shadow strength"), &g_settings.rt_shadow_strength,
+             LN("Sets how dark the traced shadows are."), true, nullptr);
+    need_ray_traced_scene();
+    opt_toggle("Soft ray-traced shadows", &g_settings.rt_soft_shadows, false,
+               "Keeps shadows sharp near the object casting them and softens them farther away. Uses more GPU time.");
+    strength(LN("Soft shadow strength"), &g_settings.rt_soft_shadow_strength,
+             LN("Sets how wide and pronounced the traced penumbra is."), g_settings.rt_soft_shadows, "Soft ray-traced shadows");
+    need_ray_traced_scene();
+    opt_toggle("Ray-traced indirect lighting", &g_settings.rt_indirect, false,
+               "Adds diffuse light bounced from nearby visible surfaces. Uses more GPU time.");
+    strength(LN("Indirect lighting strength"), &g_settings.rt_indirect_strength,
+             LN("Sets how strongly nearby surfaces bounce light and shade their surroundings."),
+             g_settings.rt_indirect, "Ray-traced indirect lighting");
+    need_ray_traced_scene();
+    opt_toggle("Ray-traced reflections", &g_settings.rt_reflections, false,
+               "Reflects nearby visible surfaces and uses the environment for the remaining reflections. Uses more GPU time.");
+    strength(LN("Reflection strength"), &g_settings.rt_reflection_strength,
+             LN("Sets how visible traced reflections are and how matte a surface can be to show them."),
+             g_settings.rt_reflections, "Ray-traced reflections");
+    need_ray_traced_scene();
+    opt_toggle(LN("Dynamic ray-traced lights"), &g_settings.rt_local_lights, true,
+               LN("Bright 3D effects such as projectiles light nearby floors and walls. Geometry can block the light."));
+    strength(LN("Dynamic light strength"), &g_settings.rt_local_light_strength,
+             LN("Sets the brightness and reach of light from projectiles and other luminous effects."),
+             g_settings.rt_local_lights, "Dynamic ray-traced lights");
+    static const char *const light_budgets[] = {LN("4 lights"), LN("8 lights"), LN("16 lights"), LN("Unlimited")};
+    need_ray_traced_scene();
+    opt_choice(LN("RT light budget"), &g_settings.rt_light_budget, light_budgets, N_RT_LIGHT_BUDGETS, RT_LIGHT_BUDGET_8,
+               LN("Limits how many local lights illuminate each surface. Nearby lights with a larger visible contribution take priority."));
+    need_ray_traced_scene();
+    opt_choice(LN("Local light shadow quality"), &g_settings.rt_light_shadow_quality, strengths, N_RT_STRENGTHS, RT_STRENGTH_MEDIUM,
+               LN("Controls the softness and cost of shadows from luminous effects. Objects block the light at every quality level."));
+    static const char *const light_peaks[] = {LN("Natural"), LN("Balanced"), LN("Bright"), LN("Off")};
+    need_ray_traced_scene();
+    opt_choice(LN("RT light brightness limit"), &g_settings.rt_light_peak, light_peaks, N_RT_LIGHT_PEAKS, RT_LIGHT_PEAK_BALANCED,
+               LN("Softly limits excessive added light and reflected highlights while preserving their color. Ordinary light remains unchanged below the limit's transition."));
+    need_ray_traced_scene();
+    opt_toggle(LN("Stabilize particle lighting"), &g_settings.rt_fire_stability, true,
+               LN("Calms rapid changes from persistent flames and repeated particle layers. Stable lights, ordinary pulses and moving projectiles keep their immediate response."));
+#endif
 
     opt_section("Experimental");  // (user 2026-11-12)
     opt_toggle("Frame Generation", &g_settings.frame_interp, false,
@@ -1671,7 +1752,7 @@ static void perf_overlay(float scale) {
         snprintf(head, sizeof head, L("%.0f game, %.1f / %.1f ms"), ph.fps, ph.work_ms, target);
     else snprintf(head, sizeof head, "%.1f / %.1f ms", ph.work_ms, target);
     struct Line { const char *label; char value[80]; ImU32 col; };
-    Line lines[8];
+    Line lines[10];
     int nl = 0;
     auto add = [&](const char *label, ImU32 col) -> char * {
         Line &l = lines[nl++];
@@ -1682,8 +1763,11 @@ static void perf_overlay(float scale) {
     output_scale_render_size(&rw, &rh2);
     if (rw > 0) {
         if (g_settings.dyn_res)
-            snprintf(add(L("Resolution"), c_text), 80, "%dx%d  %.0f%%", rw, rh2, output_scale_dynamic_factor() * 100);
-        else snprintf(add(L("Resolution"), c_text), 80, "%dx%d", rw, rh2);
+            snprintf(add(L("Internal resolution"), c_text), 80, "%dx%d  %.0f%%", rw, rh2, output_scale_dynamic_factor() * 100);
+        else snprintf(add(L("Internal resolution"), c_text), 80, "%dx%d", rw, rh2);
+        int ow=0,oh=0;
+        output_scale_output_size(&ow,&oh);
+        if (ow>0) snprintf(add(L("Output"),c_text),80,"%dx%d",ow,oh);
     }
     if (uint64_t ram = plat_mem_used_bytes()) snprintf(add(L("Memory"), c_text), 80, "%.1f GB", ram / 1073741824.0);
     if (rh.gpu_bytes) snprintf(add(L("GPU memory"), c_text), 80, "%.1f GB", rh.gpu_bytes / 1073741824.0);

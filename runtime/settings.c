@@ -30,6 +30,20 @@ static const char *settings_file(void) {
 
 const char *const g_audio_outs[N_AUDIO_OUTS] = {LN("Stereo"), LN("5.1")};
 static const char *const k_audio_out_keys[N_AUDIO_OUTS] = {"stereo", "5.1"};  // (else: stereo)
+static const char *const k_rt_strength_keys[N_RT_STRENGTHS] = {"low", "medium", "high"};
+static const char *const k_rt_budget_keys[N_RT_LIGHT_BUDGETS] = {"4", "8", "16", "all"};
+static const char *const k_rt_peak_keys[N_RT_LIGHT_PEAKS] = {"natural", "balanced", "bright", "off"};
+
+static int read_rt_choice(const char *value, const char *const *keys, int count, int fallback) {
+    for (int i = 0; i < count; ++i) if (!strcmp(value, keys[i])) return i;
+    return fallback;
+}
+
+static int read_rt_strength(const char *value) {
+    for (int i = 0; i < N_RT_STRENGTHS; ++i)
+        if (!strcmp(value, k_rt_strength_keys[i])) return i;
+    return RT_STRENGTH_MEDIUM;
+}
 
 // the on-screen controls' ini names (touch_ctl_<name>; runtime/ui/mobile/touch_controls.mm's order)
 const char *touch_control_name(int i) {
@@ -53,6 +67,16 @@ Settings g_settings = {
     .upscaler = UPSCALE_SHARP,  // (MetalFX on macOS, AMD FSR 1 on Windows)
     .upscaler_auto = true,
     .shadow_quality = SHADOW_DEFAULT,
+    .rt_shadow_strength = RT_STRENGTH_MEDIUM,
+    .rt_soft_shadow_strength = RT_STRENGTH_MEDIUM,
+    .rt_indirect_strength = RT_STRENGTH_MEDIUM,
+    .rt_reflection_strength = RT_STRENGTH_MEDIUM,
+    .rt_local_lights = true,
+    .rt_local_light_strength = RT_STRENGTH_MEDIUM,
+    .rt_light_budget = RT_LIGHT_BUDGET_8,
+    .rt_light_shadow_quality = RT_STRENGTH_MEDIUM,
+    .rt_light_peak = RT_LIGHT_PEAK_BALANCED,
+    .rt_fire_stability = true,
     .res_auto = true,
 };
 
@@ -155,6 +179,13 @@ const char *settings_language_name(void) {
 }
 
 int g_default_upscaler = UPSCALE_SHARP;
+const char *const g_dlss_mode_keys[N_DLSS_MODES] = {"quality", "balanced", "performance", "ultra_performance", "dlaa"};
+// (NVIDIA's ratios: 1 / 1.5, 1 / 1.72, 1 / 2, 1 / 3, and the display's own size for DLAA)
+const float g_dlss_mode_scale[N_DLSS_MODES] = {1.0f / 1.5f, 1.0f / 1.72f, 0.5f, 1.0f / 3.0f, 1.0f};
+
+static const char *upscaler_name(int u) {
+    return u == UPSCALE_BILINEAR ? "bilinear" : u == UPSCALE_FSR1 ? "fsr1" : u == UPSCALE_DLSS ? "dlss" : "metalfx";
+}
 int g_default_res_mode = RES_MATCH;
 bool g_gpu_integrated;
 
@@ -173,7 +204,7 @@ void settings_resolve_defaults(bool integrated) {
     if (g_settings.upscaler_auto) g_settings.upscaler = g_default_upscaler;
     if (g_settings.res_auto) g_settings.res_mode = g_default_res_mode;
     LOG("[settings] %s GPU: upscaler %s (%s), resolution %s (%s)%s, anti-aliasing %s\n", integrated ? "integrated" : "discrete / other",
-        g_settings.upscaler == UPSCALE_BILINEAR ? "bilinear" : g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "metalfx",
+        upscaler_name(g_settings.upscaler),
         g_settings.upscaler_auto ? "default" : "chosen", res_name(g_settings.res_mode), g_settings.res_auto ? "default" : "chosen",
         g_settings.dyn_res ? ", dynamic" : "", g_settings.antialias == AA_SMAA ? "smaa" : "off");
 }
@@ -214,6 +245,20 @@ void settings_load(void) {
                 if (!strcmp(val, corners[i])) g_settings.fps_corner = i;
         }
         else if (!strcmp(key, "frame_interp")) g_settings.frame_interp = atoi(val) != 0;
+        else if (!strcmp(key, "raytraced_shadows")) g_settings.rt_shadows = atoi(val) != 0;
+        else if (!strcmp(key, "soft_rt_shadows")) g_settings.rt_soft_shadows = atoi(val) != 0;
+        else if (!strcmp(key, "rt_indirect")) g_settings.rt_indirect = atoi(val) != 0;
+        else if (!strcmp(key, "rt_reflections")) g_settings.rt_reflections = atoi(val) != 0;
+        else if (!strcmp(key, "rt_local_lights")) g_settings.rt_local_lights = atoi(val) != 0;
+        else if (!strcmp(key, "rt_shadow_strength")) g_settings.rt_shadow_strength = read_rt_strength(val);
+        else if (!strcmp(key, "rt_soft_shadow_strength")) g_settings.rt_soft_shadow_strength = read_rt_strength(val);
+        else if (!strcmp(key, "rt_indirect_strength")) g_settings.rt_indirect_strength = read_rt_strength(val);
+        else if (!strcmp(key, "rt_reflection_strength")) g_settings.rt_reflection_strength = read_rt_strength(val);
+        else if (!strcmp(key, "rt_local_light_strength")) g_settings.rt_local_light_strength = read_rt_strength(val);
+        else if (!strcmp(key, "rt_light_budget")) g_settings.rt_light_budget = read_rt_choice(val, k_rt_budget_keys, N_RT_LIGHT_BUDGETS, RT_LIGHT_BUDGET_8);
+        else if (!strcmp(key, "rt_light_shadow_quality")) g_settings.rt_light_shadow_quality = read_rt_strength(val);
+        else if (!strcmp(key, "rt_light_peak")) g_settings.rt_light_peak = read_rt_choice(val, k_rt_peak_keys, N_RT_LIGHT_PEAKS, RT_LIGHT_PEAK_BALANCED);
+        else if (!strcmp(key, "rt_fire_stability")) g_settings.rt_fire_stability = atoi(val) != 0;
         else if (!strcmp(key, "metal_hud")) g_settings.metal_hud = atoi(val) != 0;
         else if (!strcmp(key, "resolution")) {  // (auto: never chosen, the GPU's default)
             int n = atoi(val);
@@ -229,6 +274,12 @@ void settings_load(void) {
             g_settings.upscaler_auto = !strcmp(val, "auto");
             if (!g_settings.upscaler_auto) g_settings.upscaler = !strcmp(val, "bilinear") ? UPSCALE_BILINEAR : UPSCALE_SHARP;
             else g_settings.upscaler = g_default_upscaler;
+#if defined(_WIN32)
+            if (!strcmp(val, "dlss")) g_settings.upscaler = UPSCALE_DLSS;  // (NVIDIA DLSS: Windows only)
+#endif
+        }
+        else if (!strcmp(key, "dlss_mode")) {
+            for (int i = 0; i < N_DLSS_MODES; i++) if (!strcmp(val, g_dlss_mode_keys[i])) g_settings.dlss_mode = i;
         }
         else if (!strcmp(key, "antialias")) g_settings.antialias = !strcmp(val, "off") ? AA_OFF : AA_SMAA;  // ("fxaa": SMAA now)
         else if (!strcmp(key, "shadows"))  // ("high": test builds of #602 before 3x and 4x, the same as 2x)
@@ -319,11 +370,26 @@ void settings_save(void) {
         fprintf(f, "fps_advanced = %d\n", g_settings.fps_advanced);
     }
     fprintf(f, "frame_interp = %d\n", g_settings.frame_interp);
+    fprintf(f, "raytraced_shadows = %d\n", g_settings.rt_shadows);
+    fprintf(f, "soft_rt_shadows = %d\n", g_settings.rt_soft_shadows);
+    fprintf(f, "rt_indirect = %d\n", g_settings.rt_indirect);
+    fprintf(f, "rt_reflections = %d\n", g_settings.rt_reflections);
+    fprintf(f, "rt_local_lights = %d\n", g_settings.rt_local_lights);
+    fprintf(f, "rt_shadow_strength = %s\n", k_rt_strength_keys[g_settings.rt_shadow_strength]);
+    fprintf(f, "rt_soft_shadow_strength = %s\n", k_rt_strength_keys[g_settings.rt_soft_shadow_strength]);
+    fprintf(f, "rt_indirect_strength = %s\n", k_rt_strength_keys[g_settings.rt_indirect_strength]);
+    fprintf(f, "rt_reflection_strength = %s\n", k_rt_strength_keys[g_settings.rt_reflection_strength]);
+    fprintf(f, "rt_local_light_strength = %s\n", k_rt_strength_keys[g_settings.rt_local_light_strength]);
+    fprintf(f, "rt_light_budget = %s\n", k_rt_budget_keys[g_settings.rt_light_budget]);
+    fprintf(f, "rt_light_shadow_quality = %s\n", k_rt_strength_keys[g_settings.rt_light_shadow_quality]);
+    fprintf(f, "rt_light_peak = %s\n", k_rt_peak_keys[g_settings.rt_light_peak]);
+    fprintf(f, "rt_fire_stability = %d\n", g_settings.rt_fire_stability);
 #ifdef __APPLE__
     fprintf(f, "metal_hud = %d\n", g_settings.metal_hud);
 #endif
-    fprintf(f, "upscaler = %s\n", g_settings.upscaler_auto ? "auto" : g_settings.upscaler == UPSCALE_METALFX ? "metalfx" :
-                                   g_settings.upscaler == UPSCALE_FSR1 ? "fsr1" : "bilinear");
+    fprintf(f, "upscaler = %s\n", g_settings.upscaler_auto ? "auto" : upscaler_name(g_settings.upscaler));
+    fprintf(f, "dlss_mode = %s\n", g_dlss_mode_keys[g_settings.dlss_mode >= 0 && g_settings.dlss_mode < N_DLSS_MODES
+                                                     ? g_settings.dlss_mode : DLSS_MODE_QUALITY]);
     fprintf(f, "antialias = %s\n", g_settings.antialias == AA_SMAA ? "smaa" : "off");
     {
         static const char *sh[] = {"off", "0.5x", "default", "2x", "3x", "4x"};

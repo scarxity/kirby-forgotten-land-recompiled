@@ -4,7 +4,12 @@
 
 enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9 /* output_scale.c's mode while dyn_res is on */, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
-enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows: AMD FSR 1 */ };
+enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows: AMD FSR 1 */,
+       UPSCALE_DLSS = 3 /* Windows, NVIDIA RTX: DLSS (runtime/nvn/vulkan/dlss.c); FSR 1 where it can't run */ };
+// DLSS's mode (g_settings.dlss_mode): the share of the display it draws at, in menu order
+enum { DLSS_MODE_QUALITY, DLSS_MODE_BALANCED, DLSS_MODE_PERFORMANCE, DLSS_MODE_ULTRA_PERFORMANCE, DLSS_MODE_DLAA, N_DLSS_MODES };
+extern const char *const g_dlss_mode_keys[N_DLSS_MODES];  // larecomp.ini's names
+extern const float g_dlss_mode_scale[N_DLSS_MODES];        // the render size's share of the display's
 #ifdef __APPLE__
 #define UPSCALE_SHARP UPSCALE_METALFX  // each OS's non-bilinear upscaler (the default)
 #else
@@ -13,6 +18,9 @@ enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /
 enum { AA_OFF = 0, AA_SMAA = 1 };
 // the game's shadow map: none, half the Switch's size, or 1 to 4 times it (output_scale_shadow). In menu order.
 enum { SHADOW_OFF = 0, SHADOW_HALF, SHADOW_DEFAULT, SHADOW_2X, SHADOW_3X, SHADOW_4X };
+enum { RT_STRENGTH_LOW, RT_STRENGTH_MEDIUM, RT_STRENGTH_HIGH, N_RT_STRENGTHS };
+enum { RT_LIGHT_BUDGET_4, RT_LIGHT_BUDGET_8, RT_LIGHT_BUDGET_16, RT_LIGHT_BUDGET_ALL, N_RT_LIGHT_BUDGETS };
+enum { RT_LIGHT_PEAK_NATURAL, RT_LIGHT_PEAK_BALANCED, RT_LIGHT_PEAK_BRIGHT, RT_LIGHT_PEAK_OFF, N_RT_LIGHT_PEAKS };
 enum { FPS_TARGET_60 = 0, FPS_TARGET_30 = 1, FPS_TARGET_MIXED = 2 };  // Internal FPS target (pace.c pace_target_30)
 enum { AO_SWITCH = 0, AO_HIGH = 1, AO_OFF = 2 };  // the game's ambient occlusion: the Switch's size, up to twice it (output_scale_ao), or none
 enum { PROMPTS_AUTO = 0, PROMPTS_NINTENDO = 1, PROMPTS_XBOX = 2, PROMPTS_PLAYSTATION = 3 };
@@ -37,6 +45,7 @@ typedef struct {
                          // display's resolution, res_mode set aside while it's on (output_scale.c)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     bool upscaler_auto;  // never chosen: the default for this GPU (settings_resolve_defaults); saved as "auto"
+    int dlss_mode;       // DLSS_MODE_*: with UPSCALE_DLSS, the render size (the Resolution setting is set aside)
     int antialias;       // AA_*: anti-aliasing of the game image before it is scaled to the window
     int ao_quality;      // AO_*: the resolution of the game's ambient occlusion
     int shadow_quality;  // SHADOW_*: the resolution of the game's shadow map
@@ -47,6 +56,22 @@ typedef struct {
     bool reverb;         // room reverb effect
     bool movie_audio;
     bool frame_interp;   // Frame Generation: extra images between the game's frames (runtime/nvn/interp.c)
+    bool rt_shadows;     // Ray-traced shadows (Vulkan ray queries: the shadow map's opaque casters traced, exec.c
+                         // rt_shadow_*). Read when the device is made: a change takes effect at the next start.
+                         // LARECOMP_RT_SHADOWS=1 / 0 overrides it.
+    bool rt_soft_shadows; // Use soft edges for ray-traced shadows.
+    bool rt_indirect;     // Diffuse bounce lighting from the ray-traced scene.
+    bool rt_reflections;  // Specular reflections from the ray-traced scene.
+    bool rt_local_lights; // Dynamic light from luminous 3D effects, with ray-traced occlusion.
+    int rt_shadow_strength;
+    int rt_soft_shadow_strength;
+    int rt_indirect_strength;
+    int rt_reflection_strength;
+    int rt_local_light_strength;
+    int rt_light_budget;          // Maximum contributing local lights per shaded surface; independent of brightness.
+    int rt_light_shadow_quality;  // RT_STRENGTH_*: one, three or five visibility rays per local area light.
+    int rt_light_peak;            // Soft HDR ceiling for added RT illumination; preserves color and ordinary values.
+    bool rt_fire_stability;       // Stabilize recurrent stationary flame / duplicated particle-light groups only.
     bool metal_hud;      // macOS: Apple's Metal Performance HUD over the game (runtime/nvn/metal.m metal_hud_apply)
     int show_fps;        // FPS_*: the frame rate counter's corner (FPS_OFF: none)
     int fps_corner;      // FPS_* (not off): the corner Show FPS goes back to when turned on (the menu's Position row)

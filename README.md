@@ -92,6 +92,16 @@ into one pull request to read and merge ([docs/issue-triage.md](docs/issue-triag
 the build output go to a **work folder** outside the repository. Pass it to `make` as `WORK=`. The scripts in `tools/` default to
 `../work/kfl`.
 
+## Experimental graphics options in source builds
+
+Source builds include optional Vulkan ray-traced shadows, indirect lighting, reflections and emissive local lights,
+with independent strengths and local-light budgets. Ray tracing is off by default and requires a compatible GPU.
+See [ray tracing](docs/ray-tracing.md) for the hybrid renderer's limits and current validation scope.
+
+NVIDIA DLSS Super Resolution is optional on Windows/GeForce RTX. It requires a separately built NGX bridge and
+NVIDIA's runtime DLL; neither NVIDIA binaries nor SDK headers are included. [DLSS setup](docs/dlss.md) explains the
+build and fallback behavior. These options are not part of the unmodified v0.5.0 release downloads above.
+
 ## Build from source (Windows)
 
 Install the tools once:

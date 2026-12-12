@@ -1086,9 +1086,11 @@ decided:
 
 double output_scale_dynamic_factor(void) { return g_dyn; }
 static bool g_dyn_active;  // (Dynamic is the resolution in use: output_scale, not pinned)
+float g_dlss_render_scale;
 int output_scale_dynamic_state(void) { return !g_dyn_active ? 0 : at_floor() || g_hold_dt > 0 ? 1 : 2; }
-static volatile int g_render_w, g_render_h;  // (the last frame's render size: the FPS counter's, menu.mm)
+static volatile int g_render_w, g_render_h, g_output_w, g_output_h;
 void output_scale_render_size(int *w, int *h) { *w = g_render_w, *h = g_render_h; }
+void output_scale_output_size(int *w, int *h) { *w = g_output_w, *h = g_output_h; }
 double output_scale_dynamic_hold_fps(void) { return g_hold_dt > 0 ? 1000 / g_hold_dt : 0; }
 
 // The game's ambient occlusion is drawn at a quarter of 1080p (480x270, then blurred, and a 240x135 level) and kept at
@@ -1169,6 +1171,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     // render height in units of the Switch's 1080 lines
     double h, dyn = 1.0;
     int mode = g_settings.dyn_res ? RES_DYNAMIC : g_settings.res_mode;  // (Dynamic: up to the display, the setting aside)
+    if (g_dlss_render_scale > 0) mode = RES_MATCH;  // (DLSS: its mode's share of the display; Resolution, Dynamic aside)
     if (mode != RES_DYNAMIC) g_dyn_active = false;
     // The user changed a setting that changes the GPU's load (the menu, the start screen; Dynamic's own steps are g_dyn,
     // not a setting): the frame pacer's 30 fps hold and backoff were learned under the old load (pace.c).
@@ -1195,6 +1198,7 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         else if (mode == RES_Q75) h *= 0.75;
         else if (mode == RES_Q25) h *= 0.25;
         else if (mode == RES_Q50) h *= 0.5;
+        if (g_dlss_render_scale > 0) h *= g_dlss_render_scale;
     }
     h = fmax(h, 0.1);  // (.25x of a small window)
     double ax = h * shape, ay = h;
@@ -1211,4 +1215,5 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
         o->vw = 1920.0 * wide_test * f2; o->vh = 1080.0 * f2;
     }
     o->vx = (dw - o->vw) / 2; o->vy = (dh - o->vh) / 2;
+    g_output_w = (int)lround(o->vw), g_output_h = (int)lround(o->vh);
 }
