@@ -35,6 +35,13 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL va_cb(VkDebugUtilsMessageSeverityFlagBitsE
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *count, VkExtensionProperties *props) {
     (void)layer,(void)props; *count=0; return VK_SUCCESS;
 }
+// No NGX bridge/extensions in this GPU-free validation-policy fixture. Keep
+// the same instance-extension hook as the production device initialization.
+uint32_t vk_dlss_add_extensions(bool device, const char **extensions, uint32_t count, uint32_t capacity,
+                                 const VkExtensionProperties *available, uint32_t available_count) {
+    assert(!device && extensions && count<=capacity && available && !available_count);
+    return count;
+}
 #define LOG(...) fprintf(stderr,__VA_ARGS__)
 #define FATAL(...) do { fprintf(stderr,__VA_ARGS__); fflush(stderr); _Exit(19); } while (0)
 static const char *const *SDL_Vulkan_GetInstanceExtensions(Uint32 *count) {

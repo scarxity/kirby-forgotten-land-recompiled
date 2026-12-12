@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import subprocess
 import tempfile
+from test_cc import c_compiler
 
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'runtime/nvn/vulkan/dlss.c').read_text()
@@ -67,13 +68,13 @@ int main(int argc, char **argv) {
     puts("PASS: live DLSS/FSR/bilinear selection, modes, output vs internal size, unavailable DLSS and overrides (300 switches)");
 }
 '''
-cc=ROOT.parent/'msys64/ucrt64/bin/clang.exe'
-env=dict(os.environ,PATH=str(cc.parent)+os.pathsep+os.environ['PATH'])
+cc=c_compiler()
+env=dict(os.environ)
 env.pop('LARECOMP_DLSS',None)
 with tempfile.TemporaryDirectory(prefix='kirby-display-test-') as name:
     folder=Path(name); code=folder/'test.c'; exe=folder/'test.exe'
     code.write_text(harness,encoding='utf-8')
-    subprocess.run([str(cc),'-std=gnu11','-O1','-Iruntime',str(code),'runtime/settings.c',
+    subprocess.run([*cc,'-std=gnu11','-O1','-Iruntime',str(code),'runtime/settings.c',
         'runtime/nvn/output_scale.c','-o',str(exe),'-lm'],cwd=ROOT,env=env,check=True)
     subprocess.run([str(exe)],cwd=ROOT,env=env,check=True,timeout=10)
     for value,argument in [('1','forced'),('0','disabled')]:

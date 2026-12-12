@@ -12,9 +12,17 @@ JOBS=${2:-8}
 MODE=${3:-both}
 REF=${REF:-652e234}
 OUT=build/test_translate
-mkdir -p "$OUT/old" "$OUT/dump"
-git show "$REF:runtime/nvn/maxwell/translate.c" > "$OUT/old/translate.c"
-git show "$REF:runtime/nvn/maxwell/shader.h" > "$OUT/old/shader.h"
+mkdir -p "$OUT/old/runtime/nvn/maxwell" "$OUT/dump"
+# Keep the reference's relative include tree and take every header from REF,
+# not the working tree: newer translators include shared RT shader helpers.
+git show "$REF:runtime/nvn/maxwell/translate.c" > "$OUT/old/runtime/nvn/maxwell/translate.c"
+git ls-tree -r --name-only "$REF" -- runtime/nvn/maxwell runtime/nvn/vulkan |
+while IFS= read -r path; do
+  case "$path" in
+    *.h) mkdir -p "$OUT/old/$(dirname "$path")"
+         git show "$REF:$path" > "$OUT/old/$path" ;;
+  esac
+done
 CC=${CC:-clang}
 RENAME="-Dmaxwell_translate=old_maxwell_translate -Dmaxwell_free=old_maxwell_free
  -Dmaxwell_disassemble=old_maxwell_disassemble -Dmaxwell_gmem_base=old_maxwell_gmem_base
@@ -26,10 +34,11 @@ RENAME="-Dmaxwell_translate=old_maxwell_translate -Dmaxwell_free=old_maxwell_fre
  -Dmaxwell_glsl_push=old_maxwell_glsl_push -Dmaxwell_const_data=old_maxwell_const_data
  -Dmaxwell_const_size=old_maxwell_const_size -Dmaxwell_push_base=old_maxwell_push_base -Dmaxwell_push_cap=old_maxwell_push_cap
  -Dmaxwell_glsl_fast_minmax=old_maxwell_glsl_fast_minmax
- -Dmaxwell_glsl_quad_deriv=old_maxwell_glsl_quad_deriv -Dmaxwell_glsl_tint_branch=old_maxwell_glsl_tint_branch"
+ -Dmaxwell_glsl_quad_deriv=old_maxwell_glsl_quad_deriv -Dmaxwell_glsl_tint_branch=old_maxwell_glsl_tint_branch
+ -Dmaxwell_glsl_flow_mode=old_maxwell_glsl_flow_mode -Dmaxwell_glsl_emitter_reduce=old_maxwell_glsl_emitter_reduce"
 PRE=""
 case "$(uname -s)" in MINGW*|MSYS*) PRE="-include malloc.h";; esac
-$CC -O2 -w $PRE $RENAME -c "$OUT/old/translate.c" -o "$OUT/old.o"
+$CC -O2 -w $PRE $RENAME -c "$OUT/old/runtime/nvn/maxwell/translate.c" -o "$OUT/old.o"
 $CC -O2 -Wall -c runtime/nvn/maxwell/translate.c -o "$OUT/new.o"
 if [ "${GLSL:-1}" = 1 ]; then
   $CC -O2 -Wall -DWITH_GLSL tools/test_translate.c "$OUT/new.o" "$OUT/old.o" -o "$OUT/test_translate" \

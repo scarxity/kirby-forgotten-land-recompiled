@@ -494,12 +494,27 @@ $(B)/rt_lights_test.o: tools/test_rt_lights.c $(RT_HDRS)
 	@mkdir -p $(@D)
 	$(CC) $(RTFLAGS) -c $< -o $@
 
+$(B)/rt_query_equivalence_test.o: tools/test_rt_query_equivalence.c tools/rt_query_reference.h $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_light_limits_test.o: tools/test_rt_light_limits.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
+$(B)/rt_fire_stability_test.o: tools/test_rt_fire_stability.c $(RT_HDRS)
+	@mkdir -p $(@D)
+	$(CC) $(RTFLAGS) -c $< -o $@
+
 $(RAY_QUERY_TEST): $(B)/ray_query_test.o $(B)/rt_capture_test.o $(B)/rt_facing_test.o $(B)/dlss_inputs_test.o $(B)/rt_lights_test.o \
+                   $(B)/rt_query_equivalence_test.o $(B)/rt_light_limits_test.o $(B)/rt_fire_stability_test.o \
                    $(B)/rt/nvn/maxwell/translate.o \
                    $(addprefix $(B)/rt/nvn/vulkan/,rt_acceleration.o rt_capture.o rt_shadow.o rt_shadow_map.o rt_light_tracking.o rt_light_resolve.o dlss_mv.o vma.o)
 	$(CXX) -fuse-ld=lld -o $@ $^ $(if $(DEPS),-L$(DEPS)/lib) $(RAY_QUERY_LIBS) -lm
 
-.PHONY: test-ray-query
+.PHONY: build-test-ray-query test-ray-query
+build-test-ray-query: $(RAY_QUERY_TEST)
+
 test-ray-query: $(RAY_QUERY_TEST)
 	./$(RAY_QUERY_TEST)
 	./$(RAY_QUERY_TEST) --capture || test $$? -eq 77

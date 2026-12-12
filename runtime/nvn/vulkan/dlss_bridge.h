@@ -41,7 +41,8 @@ typedef struct KflDlssApi {
                   int flags);
     // Upscales color (render size) into output (output size). jitter: the sub-pixel offset of this frame's projection,
     // in render pixels; motion: render-size motion vectors in pixels (times mv_scale), current to previous position.
-    // reset: the history is not valid (a cut). bias (or NULL): R8, 1 where DLSS keeps this frame's colour (the HUD).
+    // reset: the history is not valid (a cut). bias (or NULL): R8, 1 where DLSS keeps this frame's colour
+    // (the HUD or changed dynamic illumination).
     // Returns 1 on success.
     int (*evaluate)(VkCommandBuffer cmd, const KflDlssImage *color, const KflDlssImage *depth, const KflDlssImage *motion,
                     const KflDlssImage *bias, const KflDlssImage *output, float jitter_x, float jitter_y, float mv_scale_x,

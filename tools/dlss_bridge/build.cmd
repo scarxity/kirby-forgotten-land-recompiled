@@ -6,10 +6,12 @@ rem lib\Windows_x86_64\x64\nvsdk_ngx_s.lib, lib\Windows_x86_64\rel\nvngx_dlss.dl
 setlocal
 set "ROOT=%~dp0..\.."
 set "SDK=%~1"
-if "%SDK%"=="" set "SDK=%ROOT%\..\Kirby-Build-Tools\nvidia-dlss-sdk-310.9.16"
+if "%SDK%"=="" set "SDK=%DLSS_SDK%"
 set "VKINC=%~2"
-if "%VKINC%"=="" set "VKINC=%ROOT%\..\Kirby-Build-Tools\msys64\ucrt64\include"
+if "%VKINC%"=="" if defined VULKAN_SDK set "VKINC=%VULKAN_SDK%\Include"
 set "OUT=%ROOT%\build\dlss"
+if "%SDK%"=="" (echo Pass the NGX SDK folder as argument 1 or set DLSS_SDK. & exit /b 1)
+if "%VKINC%"=="" (echo Pass the Vulkan headers folder as argument 2 or set VULKAN_SDK. & exit /b 1)
 if not exist "%SDK%\include\nvsdk_ngx_vk.h" (echo No NGX SDK in "%SDK%" & exit /b 1)
 if not exist "%VKINC%\vulkan\vulkan.h" (echo No Vulkan headers in "%VKINC%" & exit /b 1)
 

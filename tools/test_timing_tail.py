@@ -1,6 +1,7 @@
 """Verify the captured post-present query tail and reject memory-writing lists."""
 from pathlib import Path
 import os, subprocess, tempfile
+from test_cc import c_compiler
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'runtime/nvn/vulkan/exec.c').read_text()
 function=source[source.index('static bool overlap_timing_list('):source.index('// ---- end timestamp-only lists')]
@@ -51,9 +52,9 @@ int main(void) {
     puts("PASS: captured timestamp tail accepted; draws, writes, real fences, other counters and cycles rejected");
 }
 '''
-cc=ROOT.parent/'msys64/ucrt64/bin/clang.exe'
-env=dict(os.environ,PATH=str(cc.parent)+os.pathsep+os.environ['PATH'])
+cc=c_compiler()
+env=dict(os.environ)
 with tempfile.TemporaryDirectory(prefix='kirby-timing-tail-') as name:
     folder=Path(name); c=folder/'test.c'; exe=folder/'test.exe'; c.write_text(code)
-    subprocess.run([str(cc),'-std=gnu11','-O1','-Iruntime',str(c),'-o',str(exe)],cwd=ROOT,env=env,check=True)
+    subprocess.run([*cc,'-std=gnu11','-O1','-Iruntime',str(c),'-o',str(exe)],cwd=ROOT,env=env,check=True)
     subprocess.run([str(exe)],env=env,check=True,timeout=10)

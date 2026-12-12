@@ -1,15 +1,14 @@
 """Exercise the runtime's shader/pipeline indexes beyond their former hard limits."""
 from pathlib import Path
 import os
-import re
 import subprocess
 import tempfile
+from test_cc import c_compiler
 
 ROOT=Path(__file__).resolve().parents[1]
-CC=ROOT.parent/'msys64/ucrt64/bin/clang.exe'
-env=dict(os.environ,PATH=str(CC.parent)+os.pathsep+os.environ['PATH'])
+CC=c_compiler()
+env=dict(os.environ)
 source=(ROOT/'runtime/nvn/vulkan/exec.c').read_text()
-before=(ROOT/'build/perf-stability/before/runtime/nvn/vulkan/exec.c').read_text()
 functions=source[source.index('static size_t prep_slot('):source.index('#define PREP_GET(')]
 header='''
 #include <assert.h>
@@ -51,29 +50,5 @@ with tempfile.TemporaryDirectory(prefix='kirby-index-test-') as name:
     folder=Path(name)
     code=folder/'indexes.c'; exe=folder/'indexes.exe'
     code.write_text(header+functions+main)
-    subprocess.run([str(CC),'-std=gnu11','-O2',str(code),'-o',str(exe)],env=env,check=True)
+    subprocess.run([*CC,'-std=gnu11','-O2',str(code),'-o',str(exe)],env=env,check=True)
     subprocess.run([str(exe)],env=env,check=True,timeout=10)
-    # Reproduce the old missing-key hang using its actual lookup statements,
-    # in a child with a timeout. No game or graphics driver is involved.
-    for table,limit,var,hash_name,shift in [('prog_tab',4096,'slot','h',31),('pipe_tab',8192,'pslot','ph',29)]:
-        define='PROG_TAB' if table=='prog_tab' else 'PIPE_TAB'
-        pattern=rf'uint32_t {var} = [^\n]*;\s*while \({table}\[{var}\]\.key[^\n]*;'
-        lookup=re.search(pattern,before,re.S)[0]
-        old=f'''#include <stdint.h>
-#define {define} {limit}
-static volatile struct {{ uint64_t key; }} {table}[{define}];
-int main(void) {{
-    for (uint32_t i=0;i<{define};++i) {table}[i].key=i+1;
-    uint64_t {hash_name}=100000;
-    {lookup}
-    return 0;
-}}
-'''
-        code.write_text(old)
-        subprocess.run([str(CC),'-std=gnu11','-O2',str(code),'-o',str(exe)],env=env,check=True)
-        try:
-            subprocess.run([str(exe)],env=env,timeout=.5,check=True)
-        except subprocess.TimeoutExpired:
-            print(f'CONFIRMED: former {table} lookup stalls once all {limit} entries are occupied')
-        else:
-            raise AssertionError('The preserved baseline lookup unexpectedly terminated')

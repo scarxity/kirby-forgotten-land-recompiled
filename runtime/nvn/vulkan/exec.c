@@ -4603,7 +4603,12 @@ static VkImageView dlss_upscale(VkCommandBuffer cb, TexBackend *b, VkImageView c
                  fabsf(kdlss.ready_size[0] - cw) > 0.01f || fabsf(kdlss.ready_size[1] - ch) > 0.01f;
     bool hud = kdlo.hud_frame == frame && kdlo.hud_source == b->image && kdlo.before_hud.view
             && kdlo.before_hud.w >= cw && kdlo.before_hud.h >= ch;
-    if (remap || hud || kdlss.ready_object) {
+    unsigned li = (unsigned)(kdlss.ready_frame & 1), lp = li ^ 1;
+    bool light = (kdlss.light_frame[li] == kdlss.ready_frame && kdlss.light_bias[li].view) ||
+                 (!kdlss.reset && kdlss.light_frame[lp] + 1 == kdlss.ready_frame && kdlss.light_bias[lp].view);
+    // Lighting changes need reconstruction bias even when no HUD was drawn or
+    // object moved. A previous-only light mask also marks an extinguished light.
+    if (remap || hud || kdlss.ready_object || light) {
         if (!dlss_merge(cb, color, cw, ch, hud)) {
             kdlss.reset = true;
             return VK_NULL_HANDLE;
@@ -4611,7 +4616,7 @@ static VkImageView dlss_upscale(VkCommandBuffer cb, TexBackend *b, VkImageView c
         e.mv = (KflDlssImage){kdlo.motion.image, kdlo.motion.view, VK_FORMAT_R16G16_SFLOAT, cw, ch};
         if (remap) e.depth = (KflDlssImage){kdlo.depth.image, kdlo.depth.view, VK_FORMAT_R32_SFLOAT, cw, ch};
         e.bias = (KflDlssImage){kdlo.bias.image, kdlo.bias.view, VK_FORMAT_R8_UNORM, cw, ch};
-        e.has_bias = hud;
+        e.has_bias = true;
     }
     rec_CmdCall(cb, dlss_eval_call, &e, sizeof e);
     rec_drain_commands();  // recorder result only; the GPU remains asynchronous

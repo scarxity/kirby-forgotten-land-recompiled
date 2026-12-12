@@ -33,7 +33,7 @@ int init(const wchar_t *data_path, const wchar_t *feature_path, VkInstance insta
     NVSDK_NGX_FeatureCommonInfo info = {};
     info.PathListInfo.Path = paths;
     info.PathListInfo.Length = feature_path ? 1 : 0;
-    NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.4.0", data_path,
+    NVSDK_NGX_Result r = NVSDK_NGX_VULKAN_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.5.0", data_path,
                                                               instance, physical, device, gipa, gdpa, &info);
     if (NVSDK_NGX_FAILED(r)) {
         snprintf(msg, msg_size, "NGX init failed (0x%08x)", (unsigned)r);

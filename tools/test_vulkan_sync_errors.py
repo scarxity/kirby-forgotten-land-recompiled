@@ -21,6 +21,7 @@ check = header[start:header.index('\n\n', start)]
 harness = r'''
 #include <assert.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@ static void cq_resolve_done(uint64_t seq) { resolved=seq; }
 void vk_device_fault_report(void) { faults++; }
 void vk_devlost_dump(void) { dumps++; }
 void rq_watch(const char *what, uint64_t arg) { (void)what; (void)arg; }  // (the render thread's hang dump view)
+uint64_t renderer_present_count(void) { return 0; }  // no presented frames in this GPU-free fixture
 // the recorder thread (record.c): what the translating thread queued (submit_seq), what the driver has (rec_submitted)
 static pthread_mutex_t seq_lock=PTHREAD_MUTEX_INITIALIZER;
 static uint64_t submit_seq=100, rec_sub=100, rec_waited;
