@@ -817,6 +817,13 @@ static bool stamp_expected(const char *game_dir, char *out, size_t n) {
     char gpu[512], runtime[256], exe[96] = "", code[256] = "", mods[1024] = "", list[24], path[1100];
     if (!vk_gpu_identity(gpu, sizeof gpu)) return false;
     snprintf(runtime, sizeof runtime, "%s translator %s cache %d", larecomp_version(), SHADER_TRANSLATOR_ID, SHADER_CACHE_VERSION);
+    // --shaders-status runs before vk_exec_init. Distinguish overrides from GPU defaults in the preparation stamp.
+    const char *ss = getenv("LARECOMP_VK_STATIC_STACKS"), *se = getenv("LARECOMP_VK_STRUCTURE");
+    if (ss || se) {
+        size_t used = strlen(runtime);
+        snprintf(runtime + used, sizeof runtime - used, " stacks %c structure %c",
+                 ss ? '0' + (atoi(ss) != 0) : '-', se ? '0' + (atoi(se) != 0) : '-');
+    }
     struct stat st;
     if (plat_exe_path(path, sizeof path) && !stat(path, &st))
         snprintf(exe, sizeof exe, "%lld %lld", (long long)st.st_size, (long long)st.st_mtime);
