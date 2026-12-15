@@ -1395,6 +1395,8 @@ static void st_defaults(void) {
     for (int i = 0; i < 8; i++) { st.blend[i][1] = 2; st.blend[i][2] = 1; st.blend[i][3] = 2; st.blend[i][4] = 1; st.blend[i][5] = 1; st.blend[i][6] = 1; }
 }
 
+// Effective translator settings for tr_in_hash. Structured control flow needs static stacks.
+static bool tr_structured, tr_static_only;
 static VkPipeline pipe_resolve(void *obj, bool wait);
 void vk_exec_init(void) {
     prof = getenv("LARECOMP_VK_PROF") != NULL;
@@ -1418,13 +1420,19 @@ void vk_exec_init(void) {
     maxwell_glsl_stack_vars = sa ? atoi(sa) == 0 : g_vk.props.vendorID == 0x8086;
     LOG("[vk] shader branch stacks as %s (%s)\n", maxwell_glsl_stack_vars ? "variables" : "arrays",
         sa ? "LARECOMP_VK_STACK_ARRAYS" : "default for this GPU");
-    // Structured shaders (static branch stacks + goto elimination instead of the pc-loop, translate.c) by default where
-    // they were measured: Mali (Arm's driver, Mesa's PanVK) and Adreno (Turnip). LARECOMP_VK_STATIC_STACKS=1
-    // LARECOMP_VK_STRUCTURE=1 turn them on elsewhere, =0 off anywhere.
+    // Both switches default to the GPU policy. Set both to 0 for the original pc-loop.
     maxwell_glsl_structured = g_vk.props.vendorID == 0x13B5 || g_vk.props.vendorID == 0x5143;  // (Arm, Qualcomm)
+#ifdef _WIN32
+    // RX 5700 XT (driver 26.11.2): the first beach's main pass went from 73-83 ms to 1-3 ms.
+    if (g_vk.props.vendorID == 0x1002 && g_vk.props.deviceID == 0x731f) maxwell_glsl_structured = true;
+#endif
+    const char *ss = getenv("LARECOMP_VK_STATIC_STACKS");
     const char *se = getenv("LARECOMP_VK_STRUCTURE");
-    LOG("[vk] structured shaders %s (%s)\n", (se ? atoi(se) != 0 : maxwell_glsl_structured) ? "on" : "off",
-        se ? "LARECOMP_VK_STRUCTURE" : "default for this GPU");
+    bool stacks = ss ? atoi(ss) != 0 : maxwell_glsl_structured;
+    tr_structured = stacks && (se ? atoi(se) != 0 : maxwell_glsl_structured);
+    tr_static_only = stacks && !tr_structured;
+    LOG("[vk] structured shaders %s (static stacks %s, %s)\n", tr_structured ? "on" : "off", stacks ? "on" : "off",
+        ss || se ? "environment override" : "default for this GPU");
     // c1 inlined and the hot constant buffer words as push constants by default on Mali and Adreno. Mesa's PanVK reads
     // constant buffers from memory every time. Turnip loads them into its constant file in a per-draw preamble, which
     // push constants shorten (the field's main lit pass on an Adreno 643: 7.52 -> 6.66 ms, preamble 386 -> 304
@@ -2193,7 +2201,8 @@ static void compile_program(void *arg) {
 // and the text's SPIR-V cache key (shaders.c), which compile_program loads. The file's header names this build:
 // another build's translations start a new file.
 #define TR_FILE "cache/translations.bin"
-#define TR_MAGIC 0x3152544cu  // "LTR1"
+// LTR1 keyed translations by the GPU default even when overrides changed the generated shader.
+#define TR_MAGIC 0x3252544cu  // "LTR2"
 typedef struct {
     uint64_t in, spv;
     bool vid;  // (vertex) reads gl_VertexIndex
@@ -2269,8 +2278,9 @@ static uint64_t tr_in_hash(const uint8_t *code, size_t max, int stage, const Sha
     h = hash_words(h, kw, sizeof kw);
     uint64_t g[6] = {maxwell_gmem_base, maxwell_gmem_size, maxwell_gmem_chunk_shift, maxwell_push_base, maxwell_push_cap,
                      (uint64_t)maxwell_gmem_lazy | (uint64_t)maxwell_gmem_fs_miss << 1 | (uint64_t)maxwell_glsl_stack_vars << 2 |
-                         (uint64_t)maxwell_glsl_structured << 3 | (uint64_t)maxwell_glsl_push << 4 | (uint64_t)maxwell_glsl_fast_minmax << 5 |
-                         (uint64_t)maxwell_glsl_quad_deriv << 6 | (uint64_t)maxwell_glsl_tint_branch << 7 | (uint64_t)maxwell_gmem_mirror << 8};
+                         (uint64_t)tr_structured << 3 | (uint64_t)maxwell_glsl_push << 4 | (uint64_t)maxwell_glsl_fast_minmax << 5 |
+                         (uint64_t)maxwell_glsl_quad_deriv << 6 | (uint64_t)maxwell_glsl_tint_branch << 7 | (uint64_t)maxwell_gmem_mirror << 8 |
+                         (uint64_t)tr_static_only << 9};
     h = hash_words(h, g, sizeof g);
     return h ? h : 1;
 }
