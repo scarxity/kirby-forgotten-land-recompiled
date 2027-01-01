@@ -2,6 +2,17 @@
 
 Versions are tagged `vX.Y.Z`. Small fixes bump the last number; features and large fixes bump the middle one.
 
+## Unreleased
+
+- **Freeze after a long session:** after about 10 to 15 minutes of play the picture could stop for good while the music
+  went on. The Vulkan renderer kept its shader programs in a table of 4096 entries (and its pipelines in one of 8192)
+  that never grew; the game loads the same shaders at many addresses, a key each, so a long session filled it, and the
+  search for the next new program never found a free entry. Seen on an RTX 4070 Ti: the render thread spun in
+  get_program at 100% of a core, and the frozen game's program table had all 4096 entries used. Both tables now double
+  when half full. Checked on an RTX 4070 Ti, Windows 11, with a `make RELEASE=1` build (MSYS2 UCRT64) of this change
+  together with the end-of-stage fix: a 32-minute session ran without a freeze, where two 0.5.0 sessions froze at
+  about 10 and 15 minutes; the new table alone also kept 100,000 keys with none lost.
+
 ## 0.5.0
 
 **Past the car scene, AMD cards past the first steps, prepared shaders kept.**
