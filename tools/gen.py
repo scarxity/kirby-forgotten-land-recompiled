@@ -405,7 +405,10 @@ class Module:
                     raise ValueError(f'hook {a:#x}: instruction {w:#010x}, expected {word:#010x}')
                 body = ' '.join(self.render_single(ins, a, jump, refs))
                 jumps = ' '.join(f'else if (h_ == {k + 2}) goto L_{t:x};' for k, t in enumerate(targets))
-                out.append(f'    {{ int h_ = rt_hook(c, {gaddr(a)}); if (h_ == 0) {{ {body} }} {jumps} }}'
+                call = f'rt_hook(c, {gaddr(a)})'
+                if a in HOOK_GUARDS:  # (the runtime only when the guard holds: the instruction itself stays inline)
+                    call = f'__builtin_expect({HOOK_GUARDS[a]}, 0) ? {call} : 0'
+                out.append(f'    {{ int h_ = {call}; if (h_ == 0) {{ {body} }} {jumps} }}'
                            f'  /* {a:#x}: hook (runtime/hle/hooks.c) */')
                 last = 'op'
                 continue
@@ -474,7 +477,7 @@ class Module:
 
 # tools/patches.py, for the main module only (its sites are main addresses): loaded in main() once the game version
 # is known from the NSO's build ID (tools/game_addresses.py; an unknown build ID stops the generator)
-HOOKS, PATCHES = {}, {}
+HOOKS, PATCHES, HOOK_GUARDS = {}, {}, {}
 
 # --dyn-base (lifter.gaddr): jump table and dispatch switches compare window offsets, so their case labels stay
 # constants; the hand-written patches' code addresses move with the window like the lifted ones.
@@ -534,14 +537,14 @@ def main():
     t0 = time.time()
     m = Module(args.name, args.nso, args.base, args.simd)
     if args.name == 'main':
-        global HOOKS, PATCHES
+        global HOOKS, PATCHES, HOOK_GUARDS
         import game_addresses
         try:
             version = game_addresses.select_build_id(m.nso.build_id)
         except game_addresses.UnknownGameVersion as e:
             sys.exit(f'{args.name}: {e}')
         import patches
-        HOOKS, PATCHES = patches.HOOKS, patches.PATCHES
+        HOOKS, PATCHES, HOOK_GUARDS = patches.HOOKS, patches.PATCHES, patches.HOOK_GUARDS
         label, build_id = game_addresses.VERSIONS[version]
         print(f'{args.name}: game version {label} (build {build_id[:16]}), address table {version}', file=sys.stderr)
     starts = m.boundaries()
