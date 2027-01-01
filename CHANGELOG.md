@@ -2,6 +2,19 @@
 
 Versions are tagged `vX.Y.Z`. Small fixes bump the last number; features and large fixes bump the middle one.
 
+## Unreleased
+
+- **Crash at the end of a stage:** after freeing the caged Waddle Dee at a stage's end and touching the warp star, the
+  game often crashed a moment later ("exception c0000005 accessing 0" in the script interpreter, f_70006d7ab8). The
+  rescue notice (`MissionClearNotice`, basil/Scn.bin) keeps asking whether the scene is switching
+  (`IsNeedToShortenShowTime`) through the stage's modules, and on a PC the next stage loads before the notice is done:
+  the modules were already cleaned up. That question now answers "yes" when the stage is gone, as it does during the
+  switch, and the notice closes sooner. A hook on the interpreter's field load (tools/patches.py, runtime/hle/hooks.c)
+  calls the runtime only when the load would fault. The game code is rebuilt once after this update.
+  Checked on an RTX 4070 Ti, Windows 11, with a `make RELEASE=1` build (MSYS2 UCRT64) of this change together with the
+  renderer table fix: the hook was logged once at a stage's end and the next stage loaded, where the 0.5.0 build
+  crashed. An earlier hand-built game code library with the same logic caught it twice.
+
 ## 0.5.0
 
 **Past the car scene, AMD cards past the first steps, prepared shaders kept.**
