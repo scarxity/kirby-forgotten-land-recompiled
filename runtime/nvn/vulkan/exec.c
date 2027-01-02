@@ -2434,7 +2434,7 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
 // programs and 8192 pipelines, which a long session fills (the game loads the same shaders at many addresses, a key
 // each): the probe for a new key then never found an empty slot and looped for good - the game froze, its music on.
 typedef struct { uint64_t key; void *val; } KeyTab1;
-typedef struct { KeyTab1 *t; uint32_t cap, n; } KeyTab;
+typedef struct { KeyTab1 *t; uint32_t cap, n; const char *what; } KeyTab;
 
 static uint32_t keytab_probe(const KeyTab *kt, uint64_t h, int shift) {
     uint32_t slot = (uint32_t)(h ^ (h >> shift)) & (kt->cap - 1);
@@ -2451,6 +2451,7 @@ static uint32_t keytab_slot(KeyTab *kt, uint64_t h, int shift, uint32_t first_ca
         for (uint32_t i = 0; i < old.cap; i++)
             if (old.t[i].key) kt->t[keytab_probe(kt, old.t[i].key, shift)] = old.t[i];
         free(old.t);
+        if (old.cap) LOG("[vk] %s table: %u entries, grown to %u slots\n", kt->what, kt->n, kt->cap);  // (the fix for a full table)
     }
     return keytab_probe(kt, h, shift);
 }
@@ -2466,7 +2467,7 @@ static void keytab_clear(KeyTab *kt) {
     kt->n = 0;
 }
 
-static KeyTab prog_tab;  // programs by code addresses and keys (get_program_)
+static KeyTab prog_tab = {.what = "program"};  // programs by code addresses and keys (get_program_)
 
 static void prog_fp_check(Prog *p, NvnProgram *np) {  // (the lookups below are by code address: shader_prep.h)
     shader_fp_check(&p->fp[0], &np->stages[0], "vs");
@@ -2771,7 +2772,7 @@ struct PipeMemo {
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
-static KeyTab pipe_tab;  // pipelines by key hash (draw_)
+static KeyTab pipe_tab = {.what = "pipeline"};  // pipelines by key hash (draw_)
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
