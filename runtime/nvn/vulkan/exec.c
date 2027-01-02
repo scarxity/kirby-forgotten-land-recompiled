@@ -2430,8 +2430,44 @@ static uint64_t prog_content_key(uint64_t vh, uint64_t fh, const ShaderKey *vkey
     return h;
 }
 
-#define PROG_TAB 4096
-static struct { uint64_t key; Prog *prog; } prog_tab[PROG_TAB];
+// Open-addressed tables keyed by a 64-bit hash (0: an empty slot), doubled when half full. They were fixed at 4096
+// programs and 8192 pipelines, which a long session fills (the game loads the same shaders at many addresses, a key
+// each): the probe for a new key then never found an empty slot and looped for good - the game froze, its music on.
+typedef struct { uint64_t key; void *val; } KeyTab1;
+typedef struct { KeyTab1 *t; uint32_t cap, n; const char *what; } KeyTab;
+
+static uint32_t keytab_probe(const KeyTab *kt, uint64_t h, int shift) {
+    uint32_t slot = (uint32_t)(h ^ (h >> shift)) & (kt->cap - 1);
+    while (kt->t[slot].key && kt->t[slot].key != h) slot = (slot + 1) & (kt->cap - 1);
+    return slot;
+}
+
+// h's slot, or the empty slot h goes to (room for one more is made first): fill it with keytab_put
+static uint32_t keytab_slot(KeyTab *kt, uint64_t h, int shift, uint32_t first_cap) {
+    if (kt->n * 2 >= kt->cap) {
+        KeyTab old = *kt;
+        kt->cap = old.cap ? old.cap * 2 : first_cap;
+        kt->t = calloc(kt->cap, sizeof *kt->t);
+        for (uint32_t i = 0; i < old.cap; i++)
+            if (old.t[i].key) kt->t[keytab_probe(kt, old.t[i].key, shift)] = old.t[i];
+        free(old.t);
+        if (old.cap) LOG("[vk] %s table: %u entries, grown to %u slots\n", kt->what, kt->n, kt->cap);  // (the fix for a full table)
+    }
+    return keytab_probe(kt, h, shift);
+}
+
+static void keytab_put(KeyTab *kt, uint32_t slot, uint64_t h, void *val) {
+    if (!kt->t[slot].key) kt->n++;
+    kt->t[slot].key = h;
+    kt->t[slot].val = val;
+}
+
+static void keytab_clear(KeyTab *kt) {
+    if (kt->t) memset(kt->t, 0, kt->cap * sizeof *kt->t);
+    kt->n = 0;
+}
+
+static KeyTab prog_tab = {.what = "program"};  // programs by code addresses and keys (get_program_)
 
 static void prog_fp_check(Prog *p, NvnProgram *np) {  // (the lookups below are by code address: shader_prep.h)
     shader_fp_check(&p->fp[0], &np->stages[0], "vs");
@@ -2487,11 +2523,10 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     for (int i = 0; i < 8; i++) { h ^= fkey->rt_kind[i]; h *= 0x100000001B3ull; }
     for (int i = 0; i < 2; i++) { h ^= i ? fkey->tex_sint : fkey->tex_uint; h *= 0x100000001B3ull; }
     if (!h) h = 1;
-    uint32_t slot = (uint32_t)(h ^ (h >> 31)) & (PROG_TAB - 1);
-    while (prog_tab[slot].key && prog_tab[slot].key != h) slot = (slot + 1) & (PROG_TAB - 1);
-    if (prog_tab[slot].key) {
-        prog_fp_check(prog_tab[slot].prog, np);
-        return prog_tab[slot].prog;
+    uint32_t slot = keytab_slot(&prog_tab, h, 31, 4096);
+    if (prog_tab.t[slot].key) {
+        prog_fp_check(prog_tab.t[slot].val, np);
+        return prog_tab.t[slot].val;
     }
     // Prepared before the game, or met before at another address: found by content (the same code and keys; vertex +
     // fragment only). The game loads the same shaders at several addresses (each model's archive has its own copy):
@@ -2502,8 +2537,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
         ck = vh && fh ? prog_content_key(vh, fh, vkey, fkey) : 0;
         Prog *pp = ck && prep_progs_n ? PREP_GET(prep_progs, ck) : NULL;
         if (pp) {
-            prog_tab[slot].key = h;
-            prog_tab[slot].prog = pp;
+            keytab_put(&prog_tab, slot, h, pp);
             prog_fp_check(pp, np);
             return pp;
         }
@@ -2511,8 +2545,7 @@ static Prog *get_program_(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey) {
     }
     Prog *p = calloc(1, sizeof *p);
     prog_fp_check(p, np);  // (takes the fingerprint)
-    prog_tab[slot].key = h;
-    prog_tab[slot].prog = p;
+    keytab_put(&prog_tab, slot, h, p);
     if (ck) PREP_PUT_NEW(prep_progs, ck, p);
     for (int i = 0; i < (gs ? 3 : 2); i++) {
         p->code[i] = np->stages[i].code_addr;
@@ -2739,8 +2772,7 @@ struct PipeMemo {
     Pipe *pp;
     VtxLayout vl;  // the layout pipe_key_fill made from these inputs (dynamic vertex input leaves it out of pp's key)
 };
-#define PIPE_TAB 8192
-static struct { uint64_t key; Pipe *pipe; } pipe_tab[PIPE_TAB];
+static KeyTab pipe_tab = {.what = "pipeline"};  // pipelines by key hash (draw_)
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
 // stored constants (fragment-shader hashes) and must not change.
@@ -6197,8 +6229,8 @@ static int g_cs_n;  // (compute program table below)
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
-    memset(prog_tab, 0, sizeof prog_tab);
-    memset(pipe_tab, 0, sizeof pipe_tab);
+    keytab_clear(&prog_tab);
+    keytab_clear(&pipe_tab);
     key_gen++;  // (the key memo: the tables' answers are gone)
     ds_gen++;   // (set reuse: the heap import below is destroyed at once)
     g_cs_n = 0;
@@ -7565,9 +7597,8 @@ static void draw_(CmdRec *r, bool indexed) {
         pipe_key_fill(&k, pr, &in, pass_color, pass_ncolor, pass_depth, pass_stencil, pass_samples, &vl);
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
-        uint32_t pslot = (uint32_t)(ph ^ (ph >> 29)) & (PIPE_TAB - 1);
-        while (pipe_tab[pslot].key && pipe_tab[pslot].key != ph) pslot = (pslot + 1) & (PIPE_TAB - 1);
-        pp = pipe_tab[pslot].pipe;
+        uint32_t pslot = keytab_slot(&pipe_tab, ph, 29, 8192);
+        pp = pipe_tab.t[pslot].val;
         if (!pp) {
             if (shader_rec_recording() && !pr->gi && !pr->vs_only) {  // (variant records: vertex + fragment programs only)
                 ShaderRec rec;
@@ -7590,8 +7621,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 pp->k = k;
                 run_job(build_pipeline, pp);
             }
-            pipe_tab[pslot].key = ph;
-            pipe_tab[pslot].pipe = pp;
+            keytab_put(&pipe_tab, pslot, ph, pp);
         }
         if (pm) {
             pm->gen = key_gen; pm->ncolor = pass_ncolor; pm->samples = pass_samples; pm->depth = pass_depth; pm->stencil = pass_stencil;
